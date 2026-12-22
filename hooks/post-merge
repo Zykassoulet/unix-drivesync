@@ -1,0 +1,4 @@
+#!/bin/sh
+# git pull -> restore from Drive
+"$HOME/bin/drivesync" pull
+exit 0

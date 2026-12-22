@@ -1,0 +1,7 @@
+# Copy this file to the root of a repo as ".drivesync" and commit it.
+# One path per line, relative to the repo root. Add the same paths to .gitignore.
+resources/
+
+# Optional: where to back up. Without @dest: apps-resources/<repo folder name>
+#   @dest Clients/SAS/globe              -> apps-resources/Clients/SAS/globe
+#   @dest /Volumes/MyDisk/Backups/globe  -> any folder (external disk, other cloud...)

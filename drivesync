@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# drivesync — copy the folders listed in a repo's .drivesync file to/from Google Drive.
+#   drivesync push   repo  -> Drive
+#   drivesync pull   Drive -> repo (keeps local files that are newer)
+
+source "$HOME/.config/drivesync/config"    # sets DRIVE_ROOT and MIRROR
+MODE="${1:-push}"
+
+REPO="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
+LIST="$REPO/.drivesync"
+[ -f "$LIST" ] || exit 0
+
+# Destination, from the "@dest" line of .drivesync:
+#   no @dest             -> DRIVE_ROOT/<repo folder name>
+#   @dest Clients/SAS    -> DRIVE_ROOT/Clients/SAS
+#   @dest /path or ~/... -> that exact folder (any folder: Drive, external disk...)
+SUB="$(sed -n 's/^@dest[[:space:]]*//p' "$LIST" | head -n1 | sed 's/[[:space:]]*$//')"
+case "$SUB" in
+  "")    DEST="$DRIVE_ROOT/$(basename "$REPO")"; BASE="$DRIVE_ROOT" ;;
+  /*)    DEST="$SUB";                 BASE="$(dirname "$DEST")" ;;
+  "~/"*) DEST="$HOME/${SUB#\~/}";     BASE="$(dirname "$DEST")" ;;
+  *)     DEST="$DRIVE_ROOT/$SUB";     BASE="$DRIVE_ROOT" ;;
+esac
+
+# Don't create anything if the backup location is missing (Drive not running, disk not plugged in)
+[ -d "$BASE" ] || { echo "drivesync: $BASE not found, skipped"; exit 0; }
+
+# File size in bytes (stat options differ between macOS and Linux)
+if [ "$(uname)" = "Darwin" ]; then fsize() { stat -f %z "$1"; }; else fsize() { stat -c %s "$1"; }; fi
+
+# 1234567 -> "1.2 MB"
+human() {
+  awk -v b="$1" 'BEGIN { split("bytes kB MB GB TB", u, " "); i = 1
+    while (b >= 1000 && i < 5) { b /= 1000; i++ }
+    if (i == 1) printf "%d %s", b, u[i]; else printf "%.1f %s", b, u[i] }'
+}
+
+[ "$MODE" = "pull" ] && echo "drivesync: restoring from $DEST" || echo "drivesync: backing up to $DEST"
+
+grep -v -e '^#' -e '^@' -e '^[[:space:]]*$' "$LIST" | while read -r path; do
+  path="${path%/}"
+  if [ "$MODE" = "pull" ]; then
+    src="$DEST/$path"; dst="$REPO/$path"; opts="--update"
+  else
+    src="$REPO/$path"; dst="$DEST/$path"; opts=""
+    [ "$MIRROR" = "1" ] && opts="--delete"   # files deleted locally are deleted in the backup too
+  fi
+  [ -e "$src" ] || { echo "drivesync:   $path: not found, skipped"; continue; }
+  mkdir -p "$(dirname "$dst")"
+
+  # -v makes rsync list each file it copies ("deleting ..." for deletions)
+  out="$(rsync -av $opts --exclude=.DS_Store "$src" "$(dirname "$dst")/" 2>&1)" \
+    || { echo "drivesync:   $path: FAILED"; echo "$out"; continue; }
+
+  # Count the copied files and add up their sizes
+  files=0; bytes=0; deleted=0
+  while IFS= read -r line; do
+    case "$line" in
+      "deleting "*) deleted=$((deleted + 1)) ;;
+      *) f="$(dirname "$dst")/$line"
+         if [ -n "$line" ] && [ -f "$f" ]; then
+           files=$((files + 1)); bytes=$((bytes + $(fsize "$f")))
+         fi ;;
+    esac
+  done <<< "$out"
+
+  if [ "$files" -eq 0 ] && [ "$deleted" -eq 0 ]; then
+    echo "drivesync:   $path: already up to date"
+  else
+    msg="$files file(s) copied, $(human "$bytes")"
+    [ "$deleted" -gt 0 ] && msg="$msg, $deleted deleted"
+    echo "drivesync:   $path: $msg"
+  fi
+done
+
+exit 0   # never block git

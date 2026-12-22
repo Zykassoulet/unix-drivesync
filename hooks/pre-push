@@ -1,0 +1,4 @@
+#!/bin/sh
+# git push -> back up to Drive
+"$HOME/bin/drivesync" push </dev/null
+exit 0
