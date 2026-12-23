@@ -31,6 +31,12 @@ rm -rf "$HOME/backups"; mkdir -p "$HOME/new-backups"
 out=$(echo "$HOME/new-backups" | bash "$REPO/install.sh" 2>&1)
 check "install when the kept folder no longer exists: asks again" '. "$HOME/.config/drivesync/config"; [ "$DRIVE_ROOT" = "$HOME/new-backups" ]' "$out"
 
+fresh rel; mkdir -p "$HOME/backups"
+out=$(echo "tests" | bash "$REPO/install.sh" 2>&1); rc=$?
+check "install with a relative backup folder: refused" '[ $rc -ne 0 ] && [[ "$out" == *"full path"* ]] && [ ! -f "$HOME/.config/drivesync/config" ]' "$out"
+out=$(bash "$REPO/install.sh" </dev/null 2>&1); rc=$?
+check "install with no input: says no folder was given" '[ $rc -ne 0 ] && [[ "$out" == *"No backup folder given"* ]]' "$out"
+
 fresh excl; mkdir -p "$HOME/backups"; printf 'node_modules/' > "$HOME/myignore"   # no final newline
 git config --global core.excludesFile "~/myignore"
 out=$(echo "$HOME/backups" | bash "$REPO/install.sh" 2>&1)

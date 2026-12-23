@@ -37,21 +37,27 @@ echo x > "$T/none/.drivesync"; out=$(ds push); check "old .drivesync file: error
 
 # ---- .drivesync-include validation --------------------------------------------------------------------------------
 P="$T/proj"; newproj "$P" proj; cd "$P"
-for bad in "." "a/../b" "/abs" ".drivesync" ".drivesync-include" "added.txt"; do
+# The paths exist, so a refusal cannot come from the "missing" check instead.
+mkdir -p a/data b .drivesync-x; ln -s a lnk; echo x > added.txt
+for bad in "." "a/../b" "a/./data" "a//data" "lnk//" "/abs" ".drivesync-x" "added.txt"; do
   printf '%s\n@dest proj\n' "$bad" > .drivesync-include; out=$(ds push); rc=$?
-  check "listed path '$bad' refused" '[ $rc -ne 0 ]' "$out"
+  check "listed path '$bad' refused" '[ $rc -ne 0 ] && [[ "$out" == *"$bad"* ]] && [[ "$out" != *"missing in"* ]] && [ ! -d "$B/proj" ]' "$out"
 done
+rm -rf a b .drivesync-x lnk added.txt
 printf 'resources/\n' > .drivesync-include; out=$(ds push); check "no @dest: error naming the line" '[[ "$out" == *"add a line"* ]]' "$out"
 printf 'resources/\n@dest\n' > .drivesync-include; out=$(ds push); rc=$?; check "empty @dest refused" '[ $rc -ne 0 ]' "$out"
 printf 'resources/\n@dest a/../b\n' > .drivesync-include; out=$(ds push); rc=$?; check "@dest with .. refused" '[ $rc -ne 0 ] && [[ "$out" == *".."* ]]' "$out"
 printf 'a..b\n@dest proj\n' > .drivesync-include; mkdir -p a..b; out=$(ds push); rc=$?; check "listed path 'a..b' accepted" '[ $rc -eq 0 ]' "$out"
 rm -rf a..b "$B/proj"
+printf '.config\n@dest proj\n' > .drivesync-include; mkdir -p .config; out=$(ds push); rc=$?; check "listed path '.config' (a name starting with a dot) accepted" '[ $rc -eq 0 ]' "$out"
+rm -rf .config "$B/proj"
+printf 'resources/\n@destination x\n' > .drivesync-include; out=$(ds push); rc=$?; check "'@destination x' is not read as @dest" '[ $rc -ne 0 ] && [[ "$out" == *"add a line"* ]]' "$out"
 
 # ---- push: first push, replace/delete/add ---------------------------------------------------------------------------
 newproj "$P" proj; cd "$P"
 echo one > resources/a.txt; echo two > resources/b.txt; mkdir resources/sub; echo s > resources/sub/c.txt
 out=$(ds push); check "first push: backup created, summary only" \
-  '[ -f "$B/proj/resources/sub/c.txt" ] && [[ "$out" != *"  added"* ]] && [[ "$out" == *"3 added"* || "$out" == *"added,"* ]]' "$out"
+  '[ -f "$B/proj/resources/sub/c.txt" ] && [[ "$out" != *"  added"* ]] && [[ "$out" == *"5 added"* ]]' "$out"
 v1=$(ls "$B/proj/.drivesync"); check "first push: added.txt has no ./ line" '! grep -qx "\./\|\." "$B/proj/.drivesync/$v1/added.txt"' "$(cat "$B/proj/.drivesync/$v1/added.txt")"
 out=$(ds push); check "push with no change: up to date, no version folder" \
   '[[ "$out" == *"already up to date"* ]] && [ $(ls "$B/proj/.drivesync" | wc -l) -eq 1 ]' "$out"
@@ -82,6 +88,7 @@ out=$(ds pull); pv=$(ls "$P/.drivesync" | tail -n1)
 check "pull: project equals backup" 'diff -r resources "$B/proj/resources" >/dev/null' "$out"
 check "pull: old local versions kept in the project" \
   '[ "$(cat ".drivesync/$pv/resources/a.txt")" = "one, changed" ] && [ -f ".drivesync/$pv/resources/new.txt" ] && [ -f ".drivesync/$pv/resources/local.txt" ]' "$(ls -R .drivesync)"
+sleep 1; out=$(ds pull); check "pull with no change: up to date, no new local version" '[[ "$out" == *"already up to date"* ]] && [ $(ls .drivesync | wc -l) -eq 1 ]' "$out"
 
 # ---- subfolder, non-git -----------------------------------------------------------------------------------------------
 cd resources/sub; out=$(ds push); check "command from a subfolder works on the project" '[[ "$out" == *"already up to date"* ]]' "$out"; cd "$P"
@@ -115,7 +122,7 @@ out=$(ds push); vu=$(ls "$B/undo/.drivesync" | tail -n1)
 check "added symlink listed in added.txt" 'grep -qx resources/lnk "$B/undo/.drivesync/$vu/added.txt"' "$(cat "$B/undo/.drivesync/$vu/added.txt")"
 touch "$B/undo/resources/x/.DS_Store"                                 # the Finder browsing the backup
 out=$(no_ds undo); check "undo answered no: nothing changed" '[ -d "$B/undo/.drivesync/$vu" ] && [ -f "$B/undo/resources/x/f" ]' "$out"
-out=$("$DS" undo </dev/null 2>&1 | cat); check "undo without a terminal: refused" '[[ "$out" == *"no terminal"* ]] && [ -d "$B/undo/.drivesync/$vu" ]' "$out"
+out=$(perl -MPOSIX -e "POSIX::setsid(); exec @ARGV" "$DS" undo </dev/null 2>&1); check "undo without a terminal (own session, no controlling terminal): refused" '[[ "$out" == *"no terminal"* ]] && [ -d "$B/undo/.drivesync/$vu" ]' "$out"
 out=$(yes_ds undo)
 check "undo: backup back to before the push (file<->folder, .DS_Store, symlink)" 'diff -r "$before" "$B/undo/resources" >/dev/null && [ ! -d "$B/undo/.drivesync/$vu" ]' "$out
 $(diff -r "$before" "$B/undo/resources")"
@@ -138,7 +145,11 @@ $(diff -r "$T/snap0" "$T/r1/resources")"
 out=$(ds restore "${vs[2]}" "$T/r2"); check "restore before the 3rd push equals the state then" 'diff -r "$T/snap1" "$T/r2/resources" >/dev/null' "$out
 $(diff -r "$T/snap1" "$T/r2/resources")"
 check "restore printed a summary" '[[ "$out" == *"file(s)"* ]]' "$out"
+out=$(ds restore "${vs[0]}" "$T/r0"); check "restore before the 1st push: nothing, 0 files" '[ -z "$(find "$T/r0" -type f)" ] && [[ "$out" == *"0 file(s)"* ]]' "$out"
 out=$(ds restore "${vs[1]}" "$T/r1"); rc=$?; check "restore into a non-empty folder: refused" '[ $rc -ne 0 ]' "$out"
+mv "$B/rest/.drivesync/${vs[0]}" "$B/rest/.drivesync/2020-01-01_00-00-00"     # make the oldest version prunable
+out=$(yes_ds prune 2021-01-01); rm -rf "$T/r2"
+out=$(ds restore "${vs[2]}" "$T/r2"); check "restore of a kept version after prune" '[ ! -d "$B/rest/.drivesync/2020-01-01_00-00-00" ] && diff -r "$T/snap1" "$T/r2/resources" >/dev/null' "$out"
 out=$(ds restore "$(ls "$P/.drivesync" | tail -n1)" "$T/r3"); rc=$?; check "restore with a pull's version: refused" '[ $rc -ne 0 ]' "$out"
 
 # ---- versions, prune -----------------------------------------------------------------------------------------------------
@@ -154,10 +165,15 @@ check "prune: only older folders deleted, in both places" \
 # ---- interrupted push, rsync failure, same second ----------------------------------------------------------------------
 I="$T/intr"; newproj "$I" intr; cd "$I"
 for i in 1 2 3 4 5; do dd if=/dev/zero of=resources/big$i bs=1m count=60 2>/dev/null; done
-"$DS" push >/dev/null 2>&1 & pid=$!; sleep 0.5; pkill -P $pid rsync 2>/dev/null; kill $pid 2>/dev/null; wait $pid 2>/dev/null
+# Kill the copying rsync itself (drivesync's child), as soon as the real run (the one with --backup-dir) starts.
+"$DS" push >/dev/null 2>&1 & pid=$!
+for i in $(seq 1 500); do pkill -f -- "--backup-dir=$B/intr" && break; sleep 0.01; done
+wait $pid; rc=$?
 vi=$(ls "$B/intr/.drivesync" 2>/dev/null | tail -n1)
+check "interrupted push: drivesync fails, copy incomplete" '[ $rc -ne 0 ] && ! diff -r resources "$B/intr/resources" >/dev/null 2>&1'
 check "interrupted push: version folder with complete added.txt" '[ -n "$vi" ] && [ $(wc -l < "$B/intr/.drivesync/$vi/added.txt") -eq 6 ]' "$(ls "$B/intr/resources" 2>&1)"
-sleep 1; out=$(ds push); check "retry after the interruption completes the push" 'diff -r resources "$B/intr/resources" >/dev/null' "$out"
+sleep 1; out=$(ds push)
+check "retry after the interruption completes the push, in a second version folder" 'diff -r resources "$B/intr/resources" >/dev/null && [ $(ls "$B/intr/.drivesync" | wc -l) -eq 2 ]' "$out"
 out=$(yes_ds undo); out=$(yes_ds undo); check "two undos after interrupted+retry: backup emptied of the pushes" '[ -z "$(ls -A "$B/intr/resources" 2>/dev/null)" ]' "$out"
 F="$T/fail"; newproj "$F" fail; cd "$F"; echo x > resources/ok; echo y > resources/secret; chmod 000 resources/secret
 out=$(ds push); rc=$?; check "rsync failing (unreadable file): error, exit 1" '[ $rc -ne 0 ] && [[ "$out" == *"rsync"* ]]' "$out"
@@ -167,6 +183,34 @@ mkdir -p "$T/fakebin"; printf '#!/bin/sh\necho 2030-01-01_00-00-00\n' > "$T/fake
 mkdir -p "$B/same/.drivesync/2030-01-01_00-00-00"; echo 22 > resources/a
 out=$(PATH="$T/fakebin:$PATH" "$DS" push 2>&1); rc=$?
 check "two runs in the same second: the second stops, nothing changed" '[ $rc -ne 0 ] && [ "$(cat "$B/same/resources/a")" = 1 ]' "$out"
+
+# ---- dry run failing; symlink retargeted; read-only file; .DS_Store in a version; version without added.txt ----------
+DF="$T/dryfail"; newproj "$DF" dryfail; cd "$DF"; echo 1 > resources/a; ds push >/dev/null; sleep 1
+echo 22 > resources/a; chmod 000 "$B/dryfail/resources"
+out=$(ds push); rc=$?; chmod 755 "$B/dryfail/resources"
+check "dry run failing: error, nothing changed, no version folder" '[ $rc -ne 0 ] && [[ "$out" == *"dry run failed"* ]] && [ $(ls "$B/dryfail/.drivesync" | wc -l) -eq 1 ]' "$out"
+
+L="$T/link"; newproj "$L" link; cd "$L"; mkdir resources/A resources/B; echo a > resources/A/f; ln -s A resources/d
+ds push >/dev/null; sleep 1; rm resources/d; ln -s B resources/d; ds push >/dev/null
+vl=($(ls "$B/link/.drivesync"))
+out=$(ds restore "${vl[1]}" "$T/lr")
+check "restore of a retargeted folder symlink: old link back, nothing put inside its target" '[ "$(readlink "$T/lr/resources/d")" = A ] && [ -z "$(ls "$T/lr/resources/B")" ]' "$out"
+out=$(yes_ds undo)
+check "undo of a retargeted folder symlink: old link back, nothing put inside its target" '[ "$(readlink "$B/link/resources/d")" = A ] && [ -z "$(ls "$B/link/resources/B")" ]' "$out"
+
+O="$T/ro"; newproj "$O" ro; cd "$O"; echo 1 > resources/a; chmod 444 resources/a; ds push >/dev/null; sleep 1
+chmod 644 resources/a; echo 22 > resources/a; chmod 444 resources/a; ds push >/dev/null
+vo=($(ls "$B/ro/.drivesync")); touch "$B/ro/.drivesync/${vo[1]}/.DS_Store" "$B/ro/.drivesync/${vo[1]}/resources/.DS_Store"
+out=$(ds restore "${vo[1]}" "$T/or")
+check "restore over a read-only file" '[ "$(cat "$T/or/resources/a")" = 1 ]' "$out"
+check ".DS_Store left in a version folder is not put back" '[ ! -e "$T/or/.DS_Store" ] && [ ! -e "$T/or/resources/.DS_Store" ]'
+
+rm "$B/ro/.drivesync/${vo[1]}/added.txt"
+out=$(yes_ds undo); check "undo of a version without added.txt: refused, version kept" '[[ "$out" == *"no added.txt"* ]] && [ -d "$B/ro/.drivesync/${vo[1]}" ]' "$out"
+out=$(ds restore "${vo[0]}" "$T/or2"); rc=$?; check "restore across a version without added.txt: refused" '[ $rc -ne 0 ] && [[ "$out" == *"no added.txt"* ]]' "$out"
+
+AB="$T/absproj"; newproj "$AB" "$T/absdest"; cd "$AB"; echo z > resources/z
+out=$(ds push); check "absolute @dest: backup in that folder" '[ -f "$T/absdest/resources/z" ]' "$out"
 
 # ---- base missing --------------------------------------------------------------------------------------------------------
 M="$T/basemissing"; newproj "$M" "/nonexistent/where/x"; cd "$M"

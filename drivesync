@@ -95,13 +95,16 @@ while IFS= read -r line || [ -n "$line" ]; do
   line="${line%"${line##*[![:space:]]}"}"                 # trailing spaces
   case "$line" in
     "" | "#"*) continue ;;
-    "@dest"*)
+    "@dest" | "@dest"[[:space:]]*)
       [ -n "$SUB" ] && die "$ROOT/$INCLUDE: more than one @dest line"
       SUB="${line#@dest}"; SUB="${SUB#"${SUB%%[![:space:]]*}"}"
       [ -n "$SUB" ] || die "$ROOT/$INCLUDE: @dest is empty" ;;
     *)
       p="${line#./}"; p="${p%/}"
       case "/$p/" in */../*) die "$ROOT/$INCLUDE: '$line': '..' is not allowed" ;; esac
+      # An empty or "." component: "lnk//" would get past the symlink check, and rsync -R reads "/./" as the
+      # point where the copied path starts ("a/./data" would land as "data").
+      case "/$p/" in *//* | */./*) die "$ROOT/$INCLUDE: '$line': empty or '.' path components are not allowed" ;; esac
       case "$p" in
         "" | .)        die "$ROOT/$INCLUDE: '$line': the whole project cannot be listed" ;;
         /*)            die "$ROOT/$INCLUDE: '$line': absolute paths are not allowed" ;;
@@ -149,8 +152,10 @@ copy() {
   [ -n "$missing" ] && die "missing in the $side_src, nothing changed:"$'\n'"${missing%$'\n'}"
   [ -n "$links" ] && die "listed paths that are symlinks are not supported, nothing changed:"$'\n'"${links%$'\n'}"
 
-  # 2. The destination (absent before a project's first push)
-  mkdir -p "$dst" || die "cannot create $dst"
+  # 2. The destination (absent before a project's first push). Created before the dry run, which would
+  #    otherwise print an unformatted "created directory" line; removed again if the dry run fails.
+  local created=0
+  if [ ! -d "$dst" ]; then mkdir -p "$dst" || die "cannot create $dst"; created=1; fi
 
   # 3. Dry run: what will be replaced, deleted, added. One rsync call for all listed paths.
   local args=() filter=(--filter='-p .DS_Store')        # Finder's files: never copied, deleted with their folder
@@ -159,7 +164,8 @@ copy() {
   dry="$(mktemp)"; err="$(mktemp)"
   if ! (cd "$src" && "$RSYNC" -naR --delete "${filter[@]}" --out-format='%i %l %n' "${args[@]}" "$dst/") \
        >"$dry" 2>"$err"; then
-    cat "$err" >&2; rm -f "$dry" "$err"; die "rsync dry run failed; nothing changed"
+    cat "$err" >&2; rm -f "$dry" "$err"; [ $created = 1 ] && rmdir "$dst" 2>/dev/null
+    die "rsync dry run failed; nothing changed"
   fi
 
   # Lines: 11 characters of flags, a space, the length, a space, the name (which keeps its own spaces).
@@ -222,12 +228,17 @@ show_versions() {  # $1 = versions directory, $2 = title
   say "  $n version(s), $(human $total)"
 }
 
+# Files and links a version folder ($1) saved, relative to it ("./path"): all but added.txt and the .DS_Store
+# files the Finder leaves when the version is browsed.
+saved_files() { (cd "$1" && find . \( -type f -o -type l \) ! -path ./added.txt ! -name .DS_Store); }
+
 # Undoes, in folder $2, what version folder $1 did: removes what it added (files and links, then folders
 # deepest first, each after the .DS_Store the Finder may have put in it), then puts back what it replaced or
 # deleted. $3 = move (undo: the version's files go back) or copy (restore: the version is kept).
 revert_version() {
   local v="$1" target="$2" mode="$3" p f
   local folders=()
+  [ -f "$v/added.txt" ] || die "$v has no added.txt: cannot tell what that push added; stopped"
   while IFS= read -r p; do
     [ -n "$p" ] || continue
     if [ -d "$target/$p" ] && [ ! -L "$target/$p" ]; then folders+=("$p")
@@ -238,7 +249,9 @@ revert_version() {
     rm -f "$target/$p/.DS_Store"
     rmdir "$target/$p" 2>/dev/null || die "$target/$p is not empty; stopped (rerun once it is fixed)"
   done <<< "$(for p in ${folders[@]+"${folders[@]}"}; do printf '%s\n' "$p"; done | sort -r)"
-  # Saved files go back one by one: moving a file onto a folder would put it inside, silently.
+  # Saved files go back one by one: moving a file onto a folder would put it inside, silently. What stands at
+  # the place is removed first: mv and cp follow a symlink to a folder and would put the file inside its
+  # target, and cp cannot overwrite a read-only file.
   while IFS= read -r f; do
     [ -n "$f" ] || continue
     f="${f#./}"
@@ -246,9 +259,10 @@ revert_version() {
       die "a folder stands where $target/$f goes back; stopped (rerun once it is fixed)"
     fi
     mkdir -p "$(dirname "$target/$f")"
+    rm -f "$target/$f"
     if [ "$mode" = move ]; then mv -f "$v/$f" "$target/$f"; else cp -pPR "$v/$f" "$target/$f"; fi \
       || die "could not put back $f; stopped"
-  done <<< "$(cd "$v" && find . \( -type f -o -type l \) ! -path ./added.txt)"
+  done <<< "$(saved_files "$v")"
 }
 
 # ---- Commands ------------------------------------------------------------------------------------------------------
@@ -281,7 +295,8 @@ case "$CMD" in
   undo)
     v="$(list_versions "$DEST/$VERSIONS" | tail -n1)"
     [ -n "$v" ] || die "nothing to undo: no version in $DEST/$VERSIONS"
-    saved="$(cd "$v" && find . \( -type f -o -type l \) ! -path ./added.txt | sed 's#^\./##')"
+    [ -f "$v/added.txt" ] || die "$v has no added.txt: cannot tell what that push added; nothing changed"
+    saved="$(saved_files "$v" | sed 's#^\./##')"
     lost="drivesync: undo of the push of $(basename "$v") (UTC) in $DEST. Lost for good:"
     while IFS= read -r p; do [ -n "$p" ] && lost="$lost"$'\n'"  added by that push: $p"; done < "$v/added.txt"
     while IFS= read -r p; do
@@ -307,6 +322,11 @@ case "$CMD" in
     total=0
     for v in "${old[@]}"; do b=$(dir_bytes "$v"); total=$((total + b)); lost="$lost"$'\n'"  $v  $(human $b)"; done
     confirm_loss "$lost"
-    for v in "${old[@]}"; do rm -rf "$v" && say "  deleted $v"; done
-    say "${#old[@]} version folder(s) deleted, $(human $total) freed" ;;
+    n=0; freed=0
+    for v in "${old[@]}"; do
+      b=$(dir_bytes "$v")
+      if rm -rf "$v"; then say "  deleted $v"; n=$((n + 1)); freed=$((freed + b)); else say "  could not delete $v"; fi
+    done
+    say "$n of ${#old[@]} version folder(s) deleted, $(human $freed) freed"
+    [ $n -eq ${#old[@]} ] || exit 1 ;;
 esac

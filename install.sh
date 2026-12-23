@@ -30,12 +30,15 @@ else
   # Typed by the user: where Google Drive (or another sync tool) keeps its files on disk differs between
   # systems and the Mac's language, so it is not guessed.
   # No -r: a path dragged from the Finder or completed with Tab escapes spaces with "\".
-  read -e -p "Backup folder (a project's @dest is relative to it): " DRIVE_ROOT
+  read -e -p "Backup folder (a project's @dest is relative to it): " DRIVE_ROOT || true   # end of input: empty
   DRIVE_ROOT="${DRIVE_ROOT%"${DRIVE_ROOT##*[![:space:]]}"}"   # trailing spaces (the Finder adds one)
   case "$DRIVE_ROOT" in
     \'*\' | \"*\") DRIVE_ROOT="${DRIVE_ROOT:1:${#DRIVE_ROOT}-2}" ;;   # pasted between quotes
   esac
   case "$DRIVE_ROOT" in "~/"*) DRIVE_ROOT="$HOME/${DRIVE_ROOT#\~/}" ;; esac
+  [ -n "$DRIVE_ROOT" ] || { echo "No backup folder given."; exit 1; }
+  # drivesync runs from any folder, so a relative path would mean a different folder each time.
+  case "$DRIVE_ROOT" in /*) ;; *) echo "Give the backup folder as a full path (starting with / or ~/): $DRIVE_ROOT"; exit 1 ;; esac
   [ -d "$DRIVE_ROOT" ] || { echo "Folder not found: $DRIVE_ROOT"; exit 1; }
 fi
 

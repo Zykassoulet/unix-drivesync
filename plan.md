@@ -38,7 +38,8 @@ resources/
 - `@dest` is required. The file is committed, so every clone and worktree, whatever its folder is named, points
   to the same backup. A file without `@dest` is an error naming the line to add. Refused: an empty `@dest`, and
   one with a `..` component (it would point at the backup root or outside it).
-- Refused listed paths: absolute; `.`; any `..` component; anything starting with `.drivesync`; `added.txt`
+- Refused listed paths: absolute; `.`; any `..` component; an empty or `.` component (`a//b`, `a/./b`: a name
+  starting with a dot, like `.config`, is accepted); anything starting with `.drivesync`; `added.txt`
   (the name of the version folders' own file); a symlink, in the project or in the backup (rsync would replace
   the other side's folder with a link, or copy its content, depending on a trailing slash: run on 2026-12-23).
 - No `.drivesync-include` in the current folder or any parent: every command except `init` says "not a
