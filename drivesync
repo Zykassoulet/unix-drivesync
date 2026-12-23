@@ -6,9 +6,10 @@
 #   drivesync push                      project -> backup; old versions in <backup>/.drivesync/<UTC time>/
 #   drivesync pull                      backup -> project; old versions in <project>/.drivesync/<UTC time>/
 #   drivesync versions                  list the version folders and their sizes
-#   drivesync restore <version> <dir>   write the state from just before push <version> into the empty <dir>
+#   drivesync restore <version>         back to a push's state (the backup just before it) or a pull's (your files
+#                                       just before it); your current files go to a new pull version first
 #   drivesync undo                      erase the last push from the backup (asks first)
-#   drivesync prune <YYYY-MM-DD>        delete the version folders older than that day, UTC (asks first)
+#   drivesync prune <YYYY-MM-DD>|undone delete the versions older than that day (UTC), or the undone ones (asks)
 #
 # Requires bash 3.2+ and the original rsync (3.x, path in the config). Apple's /usr/bin/rsync (openrsync)
 # silently ignores --delete when --backup is given, so it cannot keep versions.
@@ -43,7 +44,8 @@ confirm_loss() {
 }
 
 usage() {
-  sed -n '5,11s/^# //p' "$0" >&2
+  # The command list at the top of this file: from line 5 to the first line holding only "#"
+  awk 'NR >= 5 && /^#$/ { exit } NR >= 5 { sub(/^# /, ""); print }' "$0" >&2
   exit 1
 }
 
@@ -67,14 +69,13 @@ if [ "$CMD" = init ]; then
   [ -e "$DRIVE_ROOT/$name" ] \
     && die "$DRIVE_ROOT/$name already exists: write $INCLUDE by hand with another @dest"
   cat > "$INCLUDE" <<EOF
-# Folders and files to back up, one per line, relative to this file's folder. Git-ignore them too.
-resources/
-
 # Required: the backup folder, relative to DRIVE_ROOT (the folder install.sh asked for), absolute, or ~/...
 @dest $name
+
+# Folders and files to back up, one per line below, relative to this file's folder. Git-ignore them too.
 EOF
   say "created $PWD/$INCLUDE, backup folder: $DRIVE_ROOT/$name"
-  say "next: commit $INCLUDE, git-ignore resources/, and create it before the first push"
+  say "next: list the folders and files to back up in it, git-ignore them, and commit $INCLUDE"
   exit 0
 fi
 
@@ -109,13 +110,13 @@ while IFS= read -r line || [ -n "$line" ]; do
         "" | .)        die "$ROOT/$INCLUDE: '$line': the whole project cannot be listed" ;;
         /*)            die "$ROOT/$INCLUDE: '$line': absolute paths are not allowed" ;;
         .drivesync*)   die "$ROOT/$INCLUDE: '$line': names starting with .drivesync are drivesync's own" ;;
-        added.txt)     die "$ROOT/$INCLUDE: '$line': added.txt is the name of the version folders' list" ;;
+        added.txt | base.txt) die "$ROOT/$INCLUDE: '$line': $p is the name of a version folder's own file" ;;
       esac
       PATHS+=("$p") ;;
   esac
 done < "$ROOT/$INCLUDE"
 [ -n "$SUB" ] || die "$ROOT/$INCLUDE: add a line '@dest <backup folder>' (relative to $DRIVE_ROOT, absolute, or ~/...)"
-[ ${#PATHS[@]} -gt 0 ] || die "$ROOT/$INCLUDE lists nothing to back up"
+[ ${#PATHS[@]} -gt 0 ] || die "$ROOT/$INCLUDE lists nothing to back up: add the folders and files, one per line"
 case "/$SUB/" in */../*) die "$ROOT/$INCLUDE: @dest '$SUB': '..' is not allowed" ;; esac
 case "$SUB" in
   /*)    DEST="$SUB";                BASE="$(dirname "$SUB")" ;;
@@ -198,6 +199,12 @@ copy() {
   mkdir "$v" 2>/dev/null || { rm -f "$err"; die "$v already exists (two runs in the same second?); nothing changed"; }
   : > "$v/added.txt"
   for p in ${added[@]+"${added[@]}"}; do printf '%s\n' "$p" >> "$v/added.txt"; done
+  # A pull's version is a reverse diff from the backup's current state, which is the state right after the
+  # newest push version: base.txt names it ("none" before any push version), so that restore can rebuild it.
+  if [ "$1" = pull ]; then
+    local newest; newest="$(list_versions "$DEST/$VERSIONS" | tail -n1)"
+    if [ -n "$newest" ]; then basename "$newest" > "$v/base.txt"; else echo none > "$v/base.txt"; fi
+  fi
 
   # 6. Real run. If it fails halfway, the version folder is still usable: added.txt is already complete.
   if ! (cd "$src" && "$RSYNC" -aR --delete "${filter[@]}" --backup --backup-dir="$v" "${args[@]}" "$dst/") \
@@ -221,16 +228,18 @@ show_versions() {  # $1 = versions directory, $2 = title
   say "$2 ($1), newest first, UTC:"
   list="$(list_versions "$1")"
   if [ -z "$list" ]; then say "  none"; return; fi
+  local base
   while IFS= read -r v; do
     b=$(dir_bytes "$v"); total=$((total + b)); n=$((n + 1))
-    say "  $(basename "$v")  $(human $b)"
+    base=""; [ -f "$v/base.txt" ] && base="  (base: $(head -n1 "$v/base.txt"))"
+    say "  $(basename "$v")  $(human $b)$base"
   done <<< "$(printf '%s\n' "$list" | sort -r)"
   say "  $n version(s), $(human $total)"
 }
 
 # Files and links a version folder ($1) saved, relative to it ("./path"): all but added.txt and the .DS_Store
 # files the Finder leaves when the version is browsed.
-saved_files() { (cd "$1" && find . \( -type f -o -type l \) ! -path ./added.txt ! -name .DS_Store); }
+saved_files() { (cd "$1" && find . \( -type f -o -type l \) ! -path ./added.txt ! -path ./base.txt ! -name .DS_Store); }
 
 # Undoes, in folder $2, what version folder $1 did: removes what it added (files and links, then folders
 # deepest first, each after the .DS_Store the Finder may have put in it), then puts back what it replaced or
@@ -275,22 +284,47 @@ case "$CMD" in
     show_versions "$ROOT/$VERSIONS" "pulls (project)" ;;
 
   restore)
-    [ $# -eq 2 ] || die "usage: drivesync restore <version> <empty folder>"
-    want="$1"; out="${2%/}"
+    # Brings the project's listed paths to a version, losing nothing:
+    #   a push's version: the backup's state just before that push;
+    #   a pull's version: the project's state just before that pull.
+    # 1. pull: the project becomes the backup's current state (the state right after the newest push), and what
+    #    it replaces goes to a new local version, as with any pull;
+    # 2. revert in the project, newest first, the pushes down to the push version (included), or the pushes
+    #    newer than the pull version's base (its base.txt);
+    # 3. for a pull's version, apply it: remove what that pull added, put back the files it replaced.
+    # What steps 2 and 3 remove or overwrite is the backup's content, still in the backup: nothing is lost.
+    [ $# -eq 1 ] || die "usage: drivesync restore <version> (names: drivesync versions)"
+    want="$1"
     case "$want" in $STAMP_GLOB) ;; *) die "'$want' is not a version name (see drivesync versions)" ;; esac
-    [ -d "$DEST/$VERSIONS/$want" ] || die "no push version $want in $DEST/$VERSIONS (a pull's version is opened directly)"
-    if [ -e "$out" ]; then
-      [ -d "$out" ] && [ -z "$(ls -A "$out")" ] || die "$out is not an empty folder"
-    else mkdir -p "$out" || die "cannot create $out"; fi
-    out="$(cd "$out" && pwd)"
-    args=(); for p in "${PATHS[@]}"; do args+=("./$p"); done
-    (cd "$DEST" && "$RSYNC" -aR --filter='-p .DS_Store' "${args[@]}" "$out/") || die "copy from $DEST failed"
-    # Undo each push from the newest down to $want, in $out only.
+    pushv="$DEST/$VERSIONS/$want"; localv="$ROOT/$VERSIONS/$want"
+    if [ -d "$pushv" ] && [ -d "$localv" ]; then die "$want names both a push and a pull version: open them directly"
+    elif [ -d "$pushv" ]; then
+      kind=push; desc="the backup's state just before push $want"
+      revert="$(list_versions "$DEST/$VERSIONS" | sort -r | awk -v w="$pushv" '{ print } $0 == w { exit }')"
+    elif [ -d "$localv" ]; then
+      kind=pull; desc="your files from just before pull $want"
+      [ -f "$localv/base.txt" ] || die "$localv has no base.txt (made by an earlier drivesync): open it directly"
+      base="$(head -n1 "$localv/base.txt")"
+      case "$base" in
+        undone*) die "pull version $want was based on push ${base#undone }, which undo erased: it cannot be restored; open it directly" ;;
+        none)    revert="$(list_versions "$DEST/$VERSIONS" | sort -r)" ;;
+        *)       revert="$(list_versions "$DEST/$VERSIONS" | sort -r | awk -v b="$DEST/$VERSIONS/$base" '$0 > b')" ;;
+      esac
+    else die "no version $want in $DEST/$VERSIONS or $ROOT/$VERSIONS (see drivesync versions)"; fi
+    # Everything to apply must be usable before anything changes.
     while IFS= read -r v; do
-      revert_version "$v" "$out" copy
-      [ "$(basename "$v")" = "$want" ] && break
-    done <<< "$(list_versions "$DEST/$VERSIONS" | sort -r)"
-    say "restored the state from just before push $want into $out: $(find "$out" -type f | wc -l | tr -d ' ') file(s), $(human "$(dir_bytes "$out")")" ;;
+      [ -z "$v" ] || [ -f "$v/added.txt" ] || die "$v has no added.txt: cannot tell what that push added; nothing changed"
+    done <<< "$revert"
+    [ $kind = push ] || [ -f "$localv/added.txt" ] || die "$localv has no added.txt; nothing changed"
+
+    before="$(list_versions "$ROOT/$VERSIONS" | tail -n1)"
+    copy pull
+    saved_to="$(list_versions "$ROOT/$VERSIONS" | tail -n1)"
+    while IFS= read -r v; do [ -n "$v" ] && revert_version "$v" "$ROOT" copy; done <<< "$revert"
+    [ $kind = pull ] && revert_version "$localv" "$ROOT" copy
+    say "restored $desc"
+    if [ "$saved_to" != "$before" ]; then say "your files from before this restore are in $saved_to"
+    else say "your files matched the backup: nothing of yours was replaced"; fi ;;
 
   undo)
     v="$(list_versions "$DEST/$VERSIONS" | tail -n1)"
@@ -302,23 +336,46 @@ case "$CMD" in
     while IFS= read -r p; do
       [ -n "$p" ] && [ -e "$DEST/$p" ] && lost="$lost"$'\n'"  current version of:  $p"
     done <<< "$saved"
+    # Pull versions based on this push become impossible to restore (the state right after the push is
+    # erased). Their files are the only copy of what the project held before those pulls: they stay, marked.
+    based=()
+    while IFS= read -r lv; do
+      [ -n "$lv" ] && [ "$(head -n1 "$lv/base.txt" 2>/dev/null)" = "$(basename "$v")" ] && based+=("$lv")
+    done <<< "$(list_versions "$ROOT/$VERSIONS")"
+    for lv in ${based[@]+"${based[@]}"}; do
+      lost="$lost"$'\n'"  restoring pull version $(basename "$lv") (based on that push; its files stay)"
+    done
     confirm_loss "$lost"
     revert_version "$v" "$DEST" move
     while IFS= read -r p; do [ -n "$p" ] && say "  removed  $p"; done < "$v/added.txt"
     while IFS= read -r p; do [ -n "$p" ] && say "  put back $p"; done <<< "$saved"
     rm -rf "$v"
+    for lv in ${based[@]+"${based[@]}"}; do
+      printf 'undone %s\n' "$(basename "$v")" > "$lv/base.txt"
+      say "  pull version $(basename "$lv") can no longer be restored (its files stay in $lv)"
+    done
     say "erased the push of $(basename "$v") from $DEST"
     say "this project still holds that change: run drivesync pull (it keeps your files in $ROOT/$VERSIONS),"
     say "otherwise the next push puts it back" ;;
 
   prune)
-    [ $# -eq 1 ] && [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || die "usage: drivesync prune <YYYY-MM-DD> (UTC)"
+    # Two selections: the versions older than a day (in the backup and the project), or the project's pull
+    # versions marked undone (their base push was erased by undo, so restore refuses them). Deleting a pull
+    # version never breaks another restore: pull versions do not depend on each other.
     old=()
-    while IFS= read -r v; do
-      [ -n "$v" ] && [[ "$(basename "$v")" < "$1" ]] && old+=("$v")
-    done <<< "$(list_versions "$DEST/$VERSIONS"; list_versions "$ROOT/$VERSIONS")"
-    [ ${#old[@]} -gt 0 ] || { say "no version older than $1 (UTC)"; exit 0; }
-    lost="drivesync: version folders older than $1 (UTC):"
+    if [ $# -eq 1 ] && [ "$1" = undone ]; then
+      what="pull versions that can no longer be restored (their base push was undone)"
+      while IFS= read -r v; do
+        [ -n "$v" ] && case "$(head -n1 "$v/base.txt" 2>/dev/null)" in undone*) old+=("$v") ;; esac
+      done <<< "$(list_versions "$ROOT/$VERSIONS")"
+    elif [ $# -eq 1 ] && [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+      what="version folders older than $1 (UTC)"
+      while IFS= read -r v; do
+        [ -n "$v" ] && [[ "$(basename "$v")" < "$1" ]] && old+=("$v")
+      done <<< "$(list_versions "$DEST/$VERSIONS"; list_versions "$ROOT/$VERSIONS")"
+    else die "usage: drivesync prune <YYYY-MM-DD> (UTC) | drivesync prune undone"; fi
+    [ ${#old[@]} -gt 0 ] || { say "no $what"; exit 0; }
+    lost="drivesync: $what:"
     total=0
     for v in "${old[@]}"; do b=$(dir_bytes "$v"); total=$((total + b)); lost="$lost"$'\n'"  $v  $(human $b)"; done
     confirm_loss "$lost"
