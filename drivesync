@@ -18,6 +18,7 @@
 CONFIG="$HOME/.config/drivesync/config"
 INCLUDE=".drivesync-include"
 VERSIONS=".drivesync"                                  # versions folder, in the backup and in the project
+PRUNED="pruned.txt"                                    # in the backup's versions folder: the newest push pruned
 STAMP_GLOB='[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
 
 say() { printf 'drivesync: %s\n' "$*"; }
@@ -97,6 +98,7 @@ PATHS=()
 SUB=""
 while IFS= read -r line || [ -n "$line" ]; do
   line="${line%"${line##*[![:space:]]}"}"                 # trailing spaces
+  line="${line#"${line%%[![:space:]]*}"}"                 # leading spaces
   case "$line" in
     "" | "#"*) continue ;;
     "@dest" | "@dest"[[:space:]]*)
@@ -119,7 +121,12 @@ while IFS= read -r line || [ -n "$line" ]; do
   esac
 done < "$ROOT/$INCLUDE"
 [ -n "$SUB" ] || die "$ROOT/$INCLUDE: add a line '@dest <backup folder>' (relative to $DRIVE_ROOT, absolute, or ~/...)"
-case "/$SUB/" in */../*) die "$ROOT/$INCLUDE: @dest '$SUB': '..' is not allowed" ;; esac
+# Below the absolute or home prefix, at least one real component: "@dest ." or "@dest ~/" would make the folder
+# holding every project's backup this project's backup.
+rel="${SUB#/}"; rel="${rel#\~/}"; rel="${rel%/}"
+case "/$rel/" in
+  */../* | */./* | *//*) die "$ROOT/$INCLUDE: @dest '$SUB': empty, '.' or '..' path components are not allowed" ;;
+esac
 case "$SUB" in
   /*)    DEST="$SUB";                BASE="$(dirname "$SUB")" ;;
   "~/"*) DEST="$HOME/${SUB#\~/}";    BASE="$(dirname "$DEST")" ;;
@@ -142,6 +149,15 @@ list_versions() {
   for v in "$1"/$STAMP_GLOB; do [ -d "$v" ] && printf '%s\n' "$v"; done
 }
 
+# Deletes the version folder $1, which stops being a version at once: renamed first, since an interrupted rm -rf
+# could leave a version without its added.txt, which undo and restore refuse. Fails only when the rename fails;
+# a failed delete leaves a hidden folder, which every command ignores, and says so.
+erase_version() {
+  local t; t="$(dirname "$1")/.erasing-$(basename "$1")"
+  mv "$1" "$t" 2>/dev/null || return 1
+  rm -rf "$t" || say "could not delete $t: delete it by hand (drivesync ignores it)"
+}
+
 # ---- copy: push and pull ---------------------------------------------------------------------------------------
 # $1 = push | pull. Makes the destination's listed paths equal to the source's, deletions included, and keeps
 # what it replaces or deletes in <destination>/.drivesync/<UTC time>/, with added.txt listing what it added.
@@ -152,93 +168,121 @@ copy() {
   say "$1: $src -> $dst"
   [ ${#PATHS[@]} -gt 0 ] || die "$ROOT/$INCLUDE lists nothing to back up: add the folders and files, one per line"
 
-  # 1. Listed paths: present in the source, a symlink on neither side (rsync would replace the other side's
-  #    folder with a link, or copy its content, depending on a trailing slash).
-  local missing="" links=""
+  # 1. Listed paths: present in the source, and no symlink in them on either side, the listed path or a folder
+  #    above it (rsync would replace the other side's folder with a link, or copy its content, depending on a
+  #    trailing slash; a symlinked parent folder would be replaced by a real one).
+  local missing="" links="" q
   for p in "${PATHS[@]}"; do
-    [ -L "$src/$p" ] && links="$links  $p (in the $side_src)"$'\n'
-    [ -L "$dst/$p" ] && links="$links  $p (in the $side_dst)"$'\n'
+    q="$p"
+    while :; do
+      [ -L "$src/$q" ] && links="$links  $q (in the $side_src)"$'\n'
+      [ -L "$dst/$q" ] && links="$links  $q (in the $side_dst)"$'\n'
+      case "$q" in */*) q="${q%/*}" ;; *) break ;; esac
+    done
     [ -e "$src/$p" ] || [ -L "$src/$p" ] || missing="$missing  $p"$'\n'
   done
   [ -n "$missing" ] && die "missing in the $side_src, nothing changed:"$'\n'"${missing%$'\n'}"
-  [ -n "$links" ] && die "listed paths that are symlinks are not supported, nothing changed:"$'\n'"${links%$'\n'}"
+  [ -n "$links" ] && die "symlinks in listed paths are not supported, nothing changed:"$'\n'"$(printf '%s' "$links" | sort -u)"
 
   # 2. The destination (absent before a project's first push). Created before the dry run, which would
-  #    otherwise print an unformatted "created directory" line; removed again if the dry run fails.
-  local created=0
+  #    otherwise print an unformatted "created directory" line; removed again by any stop before the real run.
+  local created=0 dry="" err=""
   if [ ! -d "$dst" ]; then mkdir -p "$dst" || die "cannot create $dst"; created=1; fi
+  stop() {  # $1 = message: a stop before the real run leaves nothing behind
+    rm -f "$dry" "$err"
+    [ $created = 1 ] && { rmdir "$dst/$VERSIONS" 2>/dev/null; rmdir "$dst" 2>/dev/null; }
+    die "$1"
+  }
 
-  # 3. Dry run: what will be replaced, deleted, added. One rsync call for all listed paths.
+  # 3. Dry run: what will be replaced, deleted, added. One rsync call for all listed paths. rsync escapes in its
+  #    output what the locale says is not printable: with no locale (a git GUI started from the Dock runs hooks
+  #    with none) that is every accent, so rsync gets a UTF-8 one (-8 does not cover the bytes 0x80-0x9F).
   local args=() filter=(--filter='-p .DS_Store')        # Finder's files: never copied, deleted with their folder
   for p in "${PATHS[@]}"; do args+=("./$p"); done
-  local dry err
   dry="$(mktemp)"; err="$(mktemp)"
-  if ! (cd "$src" && "$RSYNC" -naR --delete "${filter[@]}" --out-format='%i %l %n' "${args[@]}" "$dst/") \
+  if ! (cd "$src" && LC_ALL=en_US.UTF-8 "$RSYNC" -naR --delete "${filter[@]}" --out-format='%i %l %n' "${args[@]}" "$dst/") \
        >"$dry" 2>"$err"; then
-    cat "$err" >&2; rm -f "$dry" "$err"; [ $created = 1 ] && rmdir "$dst" 2>/dev/null
-    die "rsync dry run failed; nothing changed"
+    cat "$err" >&2; stop "rsync dry run failed; nothing changed"
   fi
 
   # Lines: 11 characters of flags, a space, the length, a space, the name (which keeps its own spaces).
-  local line flags rest len name added=() replaced=() deleted=() bytes=0
+  local line flags rest len name added=() replaced=() deleted=() perms=() bytes=0
   while IFS= read -r line; do
     flags="${line:0:11}"; rest="${line:12}"; len="${rest%% *}"; name="${rest#* }"
-    case "$flags" in .*) continue ;; esac                 # attributes only (dates of folders...)
     [ "$name" = "./" ] && continue                        # the destination itself
-    case "$name" in *'\#'*)                               # rsync escapes newlines and backslashes
-      rm -f "$dry" "$err"; die "unsupported character in a name (newline or backslash): $name; nothing changed" ;;
+    case "$name" in *'\#'*)                               # rsync escapes newlines, invalid UTF-8, a "\#"
+      stop "unsupported name (a newline, bytes that are not UTF-8, or the characters \\#): $name; nothing changed" ;;
     esac
+    name="${name%/}"
+    # Folders above a listed path ("a" for "a/data"): rsync -R creates them, but they are not backed up, and
+    # restore refuses a version touching a path outside the listed ones.
+    listed "$name" || continue
     case "$flags" in
-      "*deleting  ") deleted+=("${name%/}") ;;
-      *+++++++++)    added+=("${name%/}") ;;
-      *)             replaced+=("${name%/}") ;;
+      .????p*)       perms+=("$name"); continue ;;        # permissions only
+      .*)            continue ;;                          # other attributes only (dates of folders...)
+      "*deleting  ") deleted+=("$name") ;;
+      *+++++++++)    added+=("$name") ;;
+      *)             replaced+=("$name") ;;
     esac
     case "$flags" in ">f"*) bytes=$((bytes + len)) ;; esac  # files only: folders report a size too
   done < "$dry"
   rm -f "$dry"
 
   # 4. Nothing to do
-  if [ $(( ${#added[@]} + ${#replaced[@]} + ${#deleted[@]} )) -eq 0 ]; then
-    rm -f "$err"; say "already up to date"; return 0
+  local changed=$(( ${#added[@]} + ${#replaced[@]} + ${#deleted[@]} ))
+  if [ $(( changed + ${#perms[@]} )) -eq 0 ]; then
+    rm -f "$err"; [ $created = 1 ] && rmdir "$dst" 2>/dev/null; say "already up to date"; return 0
   fi
 
   # 5. Version folder, created only now: an earlier stop leaves nothing behind. Its name is the UTC second; a
   #    name already used in either versions folder (a run in the same second: restore's pull then a push)
   #    would make restore unable to tell the two apart, so wait for the next second, a few times at most.
   local v stamp tries=0
-  mkdir -p "$dst/$VERSIONS"
+  mkdir -p "$dst/$VERSIONS" || stop "cannot create $dst/$VERSIONS; nothing changed"
   while :; do
     stamp="$(date -u +%Y-%m-%d_%H-%M-%S)"
     [ -e "$DEST/$VERSIONS/$stamp" ] || [ -e "$ROOT/$VERSIONS/$stamp" ] || break
     tries=$((tries + 1))
-    [ $tries -lt 3 ] || { rm -f "$err"; die "version name $stamp is already used (the clock did not move?); nothing changed"; }
+    [ $tries -lt 3 ] || stop "version name $stamp is already used (the clock did not move?); nothing changed"
     sleep 1
   done
   v="$dst/$VERSIONS/$stamp"
-  mkdir "$v" 2>/dev/null || { rm -f "$err"; die "cannot create $v; nothing changed"; }
-  : > "$v/added.txt"
-  for p in ${added[@]+"${added[@]}"}; do printf '%s\n' "$p" >> "$v/added.txt"; done
-  # A pull's version is a reverse diff from the backup's current state, which is the state right after the
-  # newest push version: base.txt names it ("none" before any push version), so that restore can rebuild it.
-  if [ "$1" = pull ]; then
-    local newest; newest="$(list_versions "$DEST/$VERSIONS" | tail -n1)"
-    if [ -n "$newest" ]; then basename "$newest" > "$v/base.txt"; else echo none > "$v/base.txt"; fi
-  fi
+  mkdir "$v" 2>/dev/null || stop "cannot create $v; nothing changed"
+  # Written in full before the real run: a short added.txt (a full disk) would make restore and undo leave
+  # what this run added in place, silently.
+  (
+    if [ ${#added[@]} -gt 0 ]; then printf '%s\n' "${added[@]}"; fi > "$v/added.txt" || exit 1
+    # A pull's version is a reverse diff from the backup's current state, which is the state right after the
+    # newest push ever made: base.txt names it, so that restore can rebuild it. That is the newest push version,
+    # or when none is left, the newest one prune deleted; "none" before any push.
+    if [ "$1" = pull ]; then
+      newest="$(list_versions "$DEST/$VERSIONS" | tail -n1)"
+      [ -n "$newest" ] && newest="$(basename "$newest")" || newest="$(head -n1 "$DEST/$VERSIONS/$PRUNED" 2>/dev/null)"
+      echo "${newest:-none}" > "$v/base.txt" || exit 1
+    fi
+  ) || { rm -rf "$v"; stop "cannot write the lists in $v; nothing changed"; }
 
   # 6. Real run. If it fails halfway, the version folder is still usable: added.txt is already complete.
-  if ! (cd "$src" && "$RSYNC" -aR --delete "${filter[@]}" --backup --backup-dir="$v" "${args[@]}" "$dst/") \
+  if ! (cd "$src" && LC_ALL=en_US.UTF-8 "$RSYNC" -aR --delete "${filter[@]}" --backup --backup-dir="$v" "${args[@]}" "$dst/") \
        >/dev/null 2>"$err"; then
     cat "$err" >&2; rm -f "$err"; die "rsync failed; what was copied so far has its old versions in $v"
   fi
   rm -f "$err"
 
-  # 7. What changed. A first push or a clone adds everything: only the summary then.
-  if [ $(( ${#replaced[@]} + ${#deleted[@]} )) -gt 0 ]; then
+  # 7. What changed. A first push or a clone adds everything: only the summary then. A run that changed
+  #    permissions only keeps no version, unless a file changed between the dry run and this run.
+  if [ $(( ${#replaced[@]} + ${#deleted[@]} + ${#perms[@]} )) -gt 0 ]; then
     for p in ${replaced[@]+"${replaced[@]}"}; do say "  replaced $p"; done
     for p in ${deleted[@]+"${deleted[@]}"};   do say "  deleted  $p"; done
     for p in ${added[@]+"${added[@]}"};       do say "  added    $p"; done
+    for p in ${perms[@]+"${perms[@]}"};       do say "  permissions $p"; done
   fi
-  say "${#replaced[@]} replaced, ${#deleted[@]} deleted, ${#added[@]} added, $(human $bytes) copied; old versions in $v"
+  local summary="${#replaced[@]} replaced, ${#deleted[@]} deleted, ${#added[@]} added, $(human $bytes) copied"
+  [ ${#perms[@]} -gt 0 ] && summary="$summary, ${#perms[@]} permission change(s)"
+  if [ $changed -eq 0 ] && [ -z "$(saved_files "$v")" ]; then
+    rm -f "$v/added.txt" "$v/base.txt"; rmdir "$v"
+    say "$summary; nothing replaced, so no version kept"
+  else say "$summary; old versions in $v"; fi
 }
 
 # ---- versions ------------------------------------------------------------------------------------------------------
@@ -325,17 +369,21 @@ case "$CMD" in
       [ -f "$localv/base.txt" ] || die "$localv has no base.txt (made by an earlier drivesync): open it directly"
       base="$(head -n1 "$localv/base.txt")"
       undone="pull version $want was based on push ${base#undone }, which undo erased: it cannot be restored; open it directly"
+      # Rebuilding the base's state needs every push made after the base. prune deletes the oldest first and
+      # records the newest it deleted: one newer than the base means a needed push is gone (prune run here
+      # deletes such pull versions with it; run in another clone or worktree, it cannot).
+      pruned="$(head -n1 "$DEST/$VERSIONS/$PRUNED" 2>/dev/null)"
+      gone="pull version $want needs every push after its base ($base), and prune deleted some (up to $pruned): it cannot be restored; open it directly"
       case "$base" in
         undone*)     die "$undone" ;;
-        none)        revert="$(list_versions "$DEST/$VERSIONS" | sort -r)" ;;
+        none)
+          [ -z "$pruned" ] || die "$gone"
+          revert="$(list_versions "$DEST/$VERSIONS" | sort -r)" ;;
         $STAMP_GLOB)
-          # A base whose folder is gone was pruned or undone. prune removes the oldest first, so a pruned base is
-          # older than every push version left; an undone one (by undo run from another clone or worktree,
-          # which could not mark this folder's versions) is not.
-          if [ ! -d "$DEST/$VERSIONS/$base" ]; then
-            oldest="$(list_versions "$DEST/$VERSIONS" | head -n1)"
-            [ -n "$oldest" ] && [[ "$base" > "$(basename "$oldest")" ]] && die "$undone"
-          fi
+          [ -n "$pruned" ] && [[ "$pruned" > "$base" ]] && die "$gone"
+          # A base whose folder is gone and that prune did not delete was erased by undo, run from another
+          # clone or worktree, which could not mark this folder's versions.
+          [ -d "$DEST/$VERSIONS/$base" ] || [ "$base" = "$pruned" ] || die "$undone"
           revert="$(list_versions "$DEST/$VERSIONS" | sort -r | awk -v b="$DEST/$VERSIONS/$base" '$0 > b')" ;;
         *)           die "$localv/base.txt holds '$base', not a version name, 'none' or 'undone ...': cannot restore it" ;;
       esac
@@ -388,7 +436,7 @@ case "$CMD" in
     revert_version "$v" "$DEST" move
     while IFS= read -r p; do [ -n "$p" ] && say "  removed  $p"; done < "$v/added.txt"
     while IFS= read -r p; do [ -n "$p" ] && say "  put back $p"; done <<< "$saved"
-    rm -rf "$v"
+    erase_version "$v" || die "could not delete $v after undoing it: delete it by hand"
     for lv in ${based[@]+"${based[@]}"}; do
       printf 'undone %s\n' "$(basename "$v")" > "$lv/base.txt"
       say "  pull version $(basename "$lv") can no longer be restored (its files stay in $lv)"
@@ -413,17 +461,24 @@ case "$CMD" in
       what="version folders older than $1 (UTC)"
       while IFS= read -r v; do
         [ -n "$v" ] && [[ "$(basename "$v")" < "$1" ]] && old+=("$v")
-      done <<< "$(list_versions "$DEST/$VERSIONS"; list_versions "$ROOT/$VERSIONS")"
+      done <<< "$(list_versions "$ROOT/$VERSIONS"; list_versions "$DEST/$VERSIONS")"
     else die "usage: drivesync prune <YYYY-MM-DD or a version name> (UTC) | drivesync prune undone"; fi
     [ ${#old[@]} -gt 0 ] || { say "no $what"; exit 0; }
     lost="drivesync: $what:"
     total=0
     for v in "${old[@]}"; do b=$(dir_bytes "$v"); total=$((total + b)); lost="$lost"$'\n'"  $v  $(human $b)"; done
     confirm_loss "$lost"
+    # Pull versions go first, and the newest push to delete is recorded before any push is: restore must know
+    # that the pushes after a pull version's base are no longer all there (see restore), even if this stops.
+    newest_push=""
+    for v in "${old[@]}"; do [ "$(dirname "$v")" = "$DEST/$VERSIONS" ] && newest_push="$(basename "$v")"; done
+    if [ -n "$newest_push" ] && [[ "$newest_push" > "$(head -n1 "$DEST/$VERSIONS/$PRUNED" 2>/dev/null)" ]]; then
+      echo "$newest_push" > "$DEST/$VERSIONS/$PRUNED" || die "cannot write $DEST/$VERSIONS/$PRUNED; nothing deleted"
+    fi
     n=0; freed=0
     for v in "${old[@]}"; do
       b=$(dir_bytes "$v")
-      if rm -rf "$v"; then say "  deleted $v"; n=$((n + 1)); freed=$((freed + b)); else say "  could not delete $v"; fi
+      if erase_version "$v"; then say "  deleted $v"; n=$((n + 1)); freed=$((freed + b)); else say "  could not delete $v"; fi
     done
     say "$n of ${#old[@]} version folder(s) deleted, $(human $freed) freed"
     [ $n -eq ${#old[@]} ] || exit 1 ;;

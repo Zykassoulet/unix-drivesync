@@ -31,6 +31,14 @@ rm -rf "$HOME/backups"; mkdir -p "$HOME/new-backups"
 out=$(echo "$HOME/new-backups" | bash "$REPO/install.sh" 2>&1)
 check "install when the kept folder no longer exists: asks again" '. "$HOME/.config/drivesync/config"; [ "$DRIVE_ROOT" = "$HOME/new-backups" ]' "$out"
 
+fresh replace; mkdir -p "$HOME/backups" "$HOME/.githooks"; git config --global core.hooksPath "$HOME/myhooks"
+printf '#!/bin/sh\necho mine\n' > "$HOME/.githooks/pre-push"
+out=$(echo "$HOME/backups" | bash "$REPO/install.sh" 2>&1); rc=$?
+check "install says what it replaces: another global hooks folder, a hook that is not drivesync's" \
+  '[ $rc -eq 0 ] && [[ "$out" == *"core.hooksPath ($HOME/myhooks)"* ]] && [[ "$out" == *"Replacing $HOME/.githooks/pre-push"* ]]' "$out"
+out=$(bash "$REPO/install.sh" </dev/null 2>&1)
+check "install again: nothing reported replaced" '[[ "$out" != *"Replacing"* ]]' "$out"
+
 fresh rel; mkdir -p "$HOME/backups"
 out=$(echo "tests" | bash "$REPO/install.sh" 2>&1); rc=$?
 check "install with a relative backup folder: refused" '[ $rc -ne 0 ] && [[ "$out" == *"full path"* ]] && [ ! -f "$HOME/.config/drivesync/config" ]' "$out"

@@ -52,10 +52,20 @@ mkdir -p "$HOME/bin" "$HOME/.githooks" "$(dirname "$CONFIG")"
 } > "$CONFIG"
 
 cp drivesync "$HOME/bin/"
+# What this replaces is said: hooks of the same name that are not drivesync's, and a global hooks folder
+# elsewhere, whose hooks stop running in every repository.
+for h in hooks/*; do
+  f="$HOME/.githooks/$(basename "$h")"
+  if [ -f "$f" ] && ! grep -q drivesync "$f"; then echo "Replacing $f (not drivesync's) with drivesync's"; fi
+done
 cp hooks/* "$HOME/.githooks/"
 # Earlier versions also installed a post-merge hook (a pull after every git pull)
 rm -f "$HOME/.githooks/post-merge"
 chmod +x "$HOME/bin/drivesync" "$HOME/.githooks/"*
+OLD_HOOKS="$(git config --global --get core.hooksPath || true)"
+if [ -n "$OLD_HOOKS" ] && [ "$OLD_HOOKS" != "$HOME/.githooks" ]; then
+  echo "Replacing git's global core.hooksPath ($OLD_HOOKS): its hooks stop running; git now runs those in $HOME/.githooks"
+fi
 git config --global core.hooksPath "$HOME/.githooks"
 
 # ---- Hide every project's .drivesync/ (the versions kept by pulls) from git: git's global ignore list is the

@@ -166,7 +166,9 @@ out=$(ds versions); check "versions shows a pull version's base" '[[ "$out" == *
 sleep 1; echo 2 > resources/a; echo y > resources/y; ds push >/dev/null; sleep 1   # a later push
 out=$(ds restore "$L"); check "restore of a pull version after a later push: files from just before that pull" 'same_as q1' "$out
 $(diff -r "$T/snapq1" resources)"
-mv "$B/pullbase/.drivesync/$X" "$B/pullbase/.drivesync/2020-01-01_00-00-00"; out=$(yes_ds prune 2021-01-01); sleep 1
+out=$(yes_ds prune "$L"); sleep 1                                              # deletes X, keeps L
+check "prune by version name: the base X is deleted, L kept" '[ ! -e "$B/pullbase/.drivesync/$X" ] && [ -d ".drivesync/$L" ]' "$out"
+check "prune records the newest push it deleted" '[ "$(cat "$B/pullbase/.drivesync/pruned.txt")" = "$X" ]' "$out"
 echo changed > resources/a
 out=$(ds restore "$L"); check "restore of a pull version whose base was pruned" 'same_as q1' "$out
 $(diff -r "$T/snapq1" resources)"
@@ -304,6 +306,82 @@ out=$(yes_ds prune "${pv[1]}")
 check "prune <version name>: deletes the older versions only" \
   '[ ! -d "$B/prunename/.drivesync/${pv[0]}" ] && [ -d "$B/prunename/.drivesync/${pv[1]}" ] && [ -d "$B/prunename/.drivesync/${pv[2]}" ]' "$out"
 out=$(ds prune 2026-12-23_1); rc=$?; check "prune with a malformed version name: refused" '[ $rc -ne 0 ]' "$out"
+
+# ---- third review: prune across folders, symlinked parents, nested paths, locale, permissions, @dest -------------
+# prune run in another folder of the project (a clone, a worktree) deletes pushes a pull version here needs.
+CA="$T/crossA"; CB="$T/crossB"; newproj "$CA" cross; newproj "$CB" cross
+cd "$CA"; echo a1 > resources/a; echo b1 > resources/b; ds push >/dev/null; sleep 1
+cd "$CB"; ds pull >/dev/null; sleep 1; echo mine > resources/a; ds pull >/dev/null; X=$(ls .drivesync | tail -n1); sleep 1
+cd "$CA"; echo b2-longer > resources/b; ds push >/dev/null; sleep 1; echo a3-longer > resources/a; ds push >/dev/null
+p3=$(ls "$B/cross/.drivesync" | tail -n1); yes_ds prune "$p3" >/dev/null
+cd "$CB"; out=$(ds restore "$X"); rc=$?
+check "restore of a pull version whose needed pushes were pruned from another folder: refused, nothing changed" \
+  '[ $rc -ne 0 ] && [[ "$out" == *"prune deleted"* ]] && [ "$(cat resources/a)" = a1 ] && [ "$(cat resources/b)" = b1 ]' "$out"
+echo none > ".drivesync/$X/base.txt"; out=$(ds restore "$X"); rc=$?
+check "restore of a pull version based on no push, after a prune: refused" '[ $rc -ne 0 ] && [[ "$out" == *"prune deleted"* ]]' "$out"
+
+# Every push pruned, then a pull: its base is the newest push pruned, and it can be restored.
+AP="$T/allpruned"; newproj "$AP" allpruned; cd "$AP"
+echo 1 > resources/a; ds push >/dev/null; sleep 1; echo 22 > resources/a; ds push >/dev/null; p2=$(ls "$B/allpruned/.drivesync" | tail -n1)
+yes_ds prune 2099-01-01 >/dev/null; echo "local edit" > resources/a; ds pull >/dev/null; L=$(ls .drivesync | tail -n1)
+check "a pull with no push version left: base is the newest push pruned" '[ "$(cat ".drivesync/$L/base.txt")" = "$p2" ]' "$(cat ".drivesync/$L/base.txt")"
+sleep 1; out=$(ds restore "$L"); check "and it can be restored" '[ "$(cat resources/a)" = "local edit" ]' "$out"
+
+# A symlinked folder above a listed path, on either side: refused before any change.
+SL="$T/symparent"; rm -rf "$SL" "$T/shared"; mkdir -p "$SL" "$T/shared/data" "$T/shared/code"; cd "$SL"
+ln -s ../shared a; echo d > a/data/x; printf 'a/data\n@dest symparent\n' > .drivesync-include
+out=$(ds push); rc=$?
+check "symlinked parent of a listed path in the project: push refused" '[ $rc -ne 0 ] && [[ "$out" == *"symlinks in listed paths"*"a (in the project)"* ]] && [ ! -d "$B/symparent" ]' "$out"
+out=$(ds pull); rc=$?
+check "symlinked parent of a listed path in the project: pull refused, link kept" '[ $rc -ne 0 ] && [ -L a ] && [ -d "$T/shared/code" ]' "$out"
+rm a; mkdir -p a/data "$B/symparent"; echo d > a/data/x; ln -s "$T/shared" "$B/symparent/a"
+out=$(ds push); rc=$?
+check "symlinked parent of a listed path in the backup: push refused" '[ $rc -ne 0 ] && [[ "$out" == *"a (in the backup)"* ]] && [ -L "$B/symparent/a" ]' "$out"
+
+# A nested listed path: folders above it are not in added.txt, so the first push can be restored and leaves
+# the project's other files there.
+NP="$T/nestedfirst"; rm -rf "$NP"; mkdir -p "$NP/a/data"; cd "$NP"
+printf 'a/data\n@dest nestedfirst\n' > .drivesync-include; echo x > a/data/x; echo keep > a/keep
+ds push >/dev/null; n1=$(ls "$B/nestedfirst/.drivesync" | tail -n1); sleep 1; echo xx > a/data/x; ds push >/dev/null
+check "first push of a nested path: the folder above it is not in added.txt" '! grep -qx a "$B/nestedfirst/.drivesync/$n1/added.txt" && grep -qx a/data/x "$B/nestedfirst/.drivesync/$n1/added.txt"'
+sleep 1; out=$(ds restore "$n1"); rc=$?
+check "restore of that first push: listed path gone, the project's other file kept" '[ $rc -eq 0 ] && [ ! -e a/data/x ] && [ "$(cat a/keep)" = keep ]' "$out"
+
+# Without a UTF-8 locale (a git GUI started from the Dock): accented names still go through.
+LO="$T/locale"; newproj "$LO" locale; cd "$LO"
+echo e > resources/$'e\xcc\x81t\xc3\xa9.txt'; echo E > resources/$'\xc3\x89t\xc3\xa9.txt'
+out=$(env -u LANG -u LC_CTYPE LC_ALL=C "$DS" push 2>&1); rc=$?
+check "push with the C locale: NFD and accented capital names copied" \
+  '[ $rc -eq 0 ] && [ -f "$B/locale/resources/$(printf "e\xcc\x81t\xc3\xa9.txt")" ] && [ -f "$B/locale/resources/$(printf "\xc3\x89t\xc3\xa9.txt")" ]' "$out"
+
+# A first push refused for a name leaves no backup folder (init of that name would then be refused).
+FN="$T/firstname"; newproj "$FN" firstname; cd "$FN"; touch resources/$'new\nline'
+out=$(ds push); rc=$?; check "first push refused for a name: says why, no backup folder left" '[ $rc -ne 0 ] && [[ "$out" == *"a newline"* ]] && [ ! -e "$B/firstname" ]' "$out"
+
+# A change of permissions only is copied, with no version kept.
+PM="$T/perms"; newproj "$PM" perms; cd "$PM"; echo p > resources/p; chmod 644 resources/p; ds push >/dev/null; sleep 1
+chmod 600 resources/p; out=$(ds push)
+check "permissions-only change: copied and reported, no version" \
+  '[ "$(stat -f %Lp "$B/perms/resources/p")" = 600 ] && [[ "$out" == *"permissions resources/p"* ]] && [[ "$out" == *"no version kept"* ]] && [ $(ls "$B/perms/.drivesync" | wc -l) -eq 1 ]' "$out"
+
+# @dest naming the folder of every backup, or with "." parts: refused. A trailing slash is fine.
+DD="$T/destdot"; newproj "$DD" x; cd "$DD"; echo d > resources/d
+for bad in "." "~/" "/" "a/./b" "a//b"; do
+  printf 'resources/\n@dest %s\n' "$bad" > .drivesync-include; out=$(ds push); rc=$?
+  check "@dest '$bad' refused" '[ $rc -ne 0 ] && [[ "$out" == *"path components"* ]] && [ ! -e "$B/resources" ]' "$out"
+done
+printf 'resources/\n@dest destdot/\n' > .drivesync-include; out=$(ds push); rc=$?
+check "@dest with a trailing slash accepted" '[ $rc -eq 0 ] && [ -f "$B/destdot/resources/d" ]' "$out"
+
+# Leading spaces of a listed path are removed, like trailing ones.
+printf '  resources/  \n@dest destdot\n' > .drivesync-include; out=$(ds push); rc=$?
+check "listed path with leading and trailing spaces: read without them" '[ $rc -eq 0 ] && [[ "$out" != *"missing"* ]]' "$out"
+
+# undo whose version folder cannot be deleted: says so and fails (the folder stays a usable version).
+UF="$T/undofail"; newproj "$UF" undofail; cd "$UF"; echo 1 > resources/a; ds push >/dev/null; sleep 1; echo 22 > resources/a; ds push >/dev/null
+chmod 555 "$B/undofail/.drivesync"; out=$(yes_ds undo); chmod 755 "$B/undofail/.drivesync"
+check "undo whose version folder cannot be deleted: error, not reported as erased" '[[ "$out" == *"could not delete"* ]] && [[ "$out" != *"erased the push"* ]]' "$out"
+check "a deleted version leaves no hidden folder behind" '! ls -a "$B/prunename/.drivesync" | grep -q erasing'
 
 # ---- base missing --------------------------------------------------------------------------------------------------------
 M="$T/basemissing"; newproj "$M" "/nonexistent/where/x"; cd "$M"

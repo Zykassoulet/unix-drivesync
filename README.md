@@ -52,7 +52,8 @@ repository or not.
 An old version of a file can also be opened directly from its version folder. Each version folder holds
 `added.txt`, the files that push or pull added; a pull's also holds `base.txt`, the push it is relative to.
 After `undo` erases a push, the pull versions based on it can no longer be restored (their files stay, and
-`versions` shows them as `undone`). Push and pull print each file they replaced, deleted or added
+`versions` shows them as `undone`). The same holds for a pull version when `prune`, run in another clone or
+worktree of the project, deleted pushes it needs: `restore` refuses it and its files stay. Push and pull print each file they replaced, deleted or added
 (only a summary when everything is new, as on a clone). `undo` and `prune` delete for good: they list what will
 be lost and go on only when you type `yes`.
 
@@ -60,7 +61,11 @@ be lost and go on only when you type `yes`.
 
 - A deleted empty folder is kept in no version folder.
 - A file created during a push, between rsync's dry run and the copy, is copied but missing from `added.txt`.
-- Listed paths that are symlinks are refused. Names holding a newline or a backslash are refused.
+- Listed paths that are symlinks, or that have a symlinked folder above them, are refused. Names holding a newline
+  or bytes that are not UTF-8 are refused.
+- A listed name cannot start or end with a space (the spaces around a line are removed).
+- Renaming a file by its case only (`a.txt` to `A.txt`) is printed as a deletion; the backup still ends right.
+- `undo` of a first push leaves the folders above a nested listed path (`a` for `a/data`) in the backup, empty.
 - Removing a line from `.drivesync-include` leaves that path in the backup, unversioned, and `restore` refuses a
   version touching it.
 - A tool that rewrites identical files with new dates makes every push copy them and keep a version of each.
@@ -68,5 +73,6 @@ be lost and go on only when you type `yes`.
 - Leaving a branch that has no commit yet (after `git checkout --orphan`) also runs the clone pull: git reports
   that branch's missing commit as zeros, as on a clone. Nothing is lost (your files go to `.drivesync/`).
 - git now uses `~/.githooks` for all repositories, so hooks in a repository's own `.git/hooks` no longer run.
+  `install.sh` says so when it replaces another global hooks folder, or a hook there that is not drivesync's.
 - When the backup folder is missing (Drive not running, disk not plugged in), drivesync says so, but the git push
   still goes through.

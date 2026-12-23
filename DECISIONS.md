@@ -16,7 +16,8 @@ given; "inferred" marks a reason not recorded at the time.
   browsable copy**: files under their own paths, never storage by content hash, so an old version is opened
   directly from its version folder.
 - **Push makes the backup equal to the project, deletions included; pull makes the project equal to the
-  backup.** Each keeps what it replaces or deletes in a version folder. The former `MIRROR` setting (whether a
+  backup.** Each keeps what it replaces or deletes in a version folder. A change of permissions only is copied
+  too, with no version (nothing was replaced); folder dates are not copied on their own. The former `MIRROR` setting (whether a
   push deletes) is gone: with versions, a deletion on push is recoverable.
 - **Pull has no `--update`: dates do not decide.** The project becomes exactly the backup; the local files it
   replaces are kept in a version.
@@ -31,8 +32,10 @@ given; "inferred" marks a reason not recorded at the time.
 - **`@dest` is required**, with no default. The file is committed, so every clone and worktree, whatever its
   folder is named, points to the same backup (a default from the folder name would differ between worktrees).
   `@dest` is relative to `DRIVE_ROOT`, absolute, or `~/...`. A missing `@dest` is an error naming the line to
-  add. Refused: an empty `@dest`, a second `@dest`, a `..` component (it would point at the backup root or
-  outside it). `@destination x` is not read as `@dest`.
+  add. Refused: an empty `@dest`, a second `@dest`, and below the absolute or `~/` prefix, a `..`, `.` or empty
+  component, or none at all (`@dest .`, `@dest ~/`, `@dest /`): each would make the backup root, or a folder
+  outside it, this project's backup. A trailing `/` is accepted. `@destination x` is not read as `@dest`.
+- **Leading and trailing spaces of a line are removed**: a listed name cannot start or end with a space.
 - **Refused listed paths**, each for a reason:
   - absolute, `.` (the whole project), any `..` component: the path must stay inside the project;
   - an empty or `.` component (`a//b`, `a/./b`): `lnk//` got past the symlink check, and rsync `-R` reads `/./`
@@ -41,11 +44,14 @@ given; "inferred" marks a reason not recorded at the time.
   - anything starting with `.drivesync`: drivesync's own names;
   - `added.txt`, `base.txt`: the names of a version folder's own files;
   - a symlink, in the project or in the backup (checked at each push and pull): rsync would replace the other
-    side's folder with a link, or copy its content, depending on a trailing slash (run 2026-12-23).
+    side's folder with a link, or copy its content, depending on a trailing slash (run 2026-12-23). The folders
+    above a listed path are checked too: with `a -> ../shared` and `a/data` listed, pull replaced the link `a`
+    with a real folder (run).
 - **A listed path missing in the source stops push or pull before any change**, naming the path and the side.
   To stop backing up a path, remove its line (its copy then stays in the backup, unversioned: a stated limit).
-- **A file that lists nothing stops push and pull** ("lists nothing to back up"); `versions`, `restore`, `undo`
-  and `prune` still work, so old versions can be listed and pruned after unlisting everything.
+- **A file that lists nothing stops push and pull** ("lists nothing to back up"); `versions`, `undo` and `prune`
+  still work, so old versions can be listed and pruned after unlisting everything. `restore` refuses every
+  version then, as it refuses any version touching a path no longer listed (see "Restore").
 - **The former name `.drivesync` is an error naming the file to rename; there is no fallback.** A file named
   `.drivesync` would also block creating the `.drivesync/` folder.
 - **`.drivesync.example` was deleted**: `drivesync init` writes the same commented file, and the example would
@@ -72,25 +78,37 @@ given; "inferred" marks a reason not recorded at the time.
     2026-12-22_17-42-05/       one folder per push that changed something (UTC)
       added.txt                paths this push added
       resources/x.webm         what this push replaced or deleted, at its own path
+    pruned.txt                 the newest push version prune deleted
 <ROOT>/.drivesync/             versions kept by pulls, same layout, plus base.txt
 ```
 
 - **A version folder holds what its operation replaced or deleted, at its own path, plus `added.txt` listing
   what it added.** An added file has no old version; without the list, `restore` and `undo` could not remove it.
+  `added.txt` lists listed paths and what is inside them only: rsync `-R` also creates the folders above a
+  listed path (`a` for `a/data`), and listing them made `restore` refuse the version (a path not listed) and
+  would make it remove the project's own folder `a` (run). `undo` of a first push therefore leaves those
+  folders, empty, in the backup.
 - **`added.txt` is plain text, one path per line**: bash reads it with `while read`. JSON would need `jq`, which
   macOS ships only since 15, for a single field.
 - **`added.txt` is written from a dry run, before anything is copied**, so it is complete even when the copy is
   interrupted: the version is usable as is (deleting a listed file that was never copied does nothing). An
-  interrupted run leaves no half-written file, and a retry lists only the rest (run 2026-12-23).
-- **A pull's version also holds `base.txt`**: the name of the newest push version at the time of the pull, or
-  `none`. Why: see "Restore".
+  interrupted run leaves no half-written file, and a retry lists only the rest (run 2026-12-23). A failed write
+  (a full disk) stops before the real run: a short list would make `restore` and `undo` leave added files in
+  place, silently.
+- **A pull's version also holds `base.txt`**: the name of the newest push at the time of the pull: the newest
+  push version, or when prune has deleted them all, the newest one it deleted (`pruned.txt`); `none` before any
+  push. Why: see "Restore".
 - **A version folder is created only when something changed**, after the dry run. Its name is the UTC
   second; a name already used in either versions folder (the backup's or the project's) makes it wait for the
   next second, three tries at most, then stop: two versions with one name would mix into one folder, and a push
   and a pull with the same name (a restore's pull followed by a push) could not be told apart by `restore`. A
   stop before that leaves nothing behind.
 - **Only folders named `YYYY-MM-DD_HH-MM-SS` are versions**; every command ignores anything else in
-  `.drivesync/`. Names are UTC, and `versions` and `prune` say so.
+  `.drivesync/` (`pruned.txt`, a `.erasing-…` folder left by a failed delete). Names are UTC, and `versions` and
+  `prune` say so.
+- **A version folder is deleted by renaming it first** (to `.erasing-<name>`), by `undo` and `prune`: it stops
+  being a version at once, where an interrupted `rm -rf` could leave a version without its `added.txt`, which
+  `undo` and `restore` refuse.
 - **`<ROOT>/.drivesync/` is never committed: `install.sh` adds `.drivesync/` to git's global ignore list**, so no
   project has to remember it. Checked in a scratch repo (run, git 2.39.5): `.drivesync/` at the root and in a
   subfolder is ignored, `.drivesync-include` is still shown. It is hidden from git only: bundlers and file
@@ -114,11 +132,17 @@ same code.
 - **The dry run's output goes to a temp file, read after rsync ends**: in bash 3.2 a loop on the right of a pipe
   loses its variables, and `< <(…)` loses rsync's exit status. Lines are cut at fixed width (flags, length,
   name), so names keep leading and trailing spaces. Lines for `./` and attribute-only lines (flags starting with
-  `.`) are ignored. Added = flags ending in `+++++++++`.
-- **A name holding a newline or a backslash stops the run before any change**: rsync prints it escaped (`\#`)
-  and it cannot be mapped back.
+  `.`) are ignored, except a change of permissions (`p` in the flags). Added = flags ending in `+++++++++`.
+  Lines for the folders above a listed path are ignored (see "Versions").
+- **rsync runs with `LC_ALL=en_US.UTF-8`**: it escapes in its output what the locale says is not printable, and
+  with no locale (a git GUI started from the Dock runs hooks with none) that is every NFD accent and `É` (run
+  with `LC_ALL=C`). `-8` does not stop it for the bytes 0x80-0x9F (run).
+- **A name rsync still prints escaped (`\#ooo`) stops the run before any change**: a newline, bytes that are not
+  UTF-8, or the characters `\#` themselves. The escaped form cannot be mapped back. A backslash otherwise, or a
+  tab, goes through (run).
 - **The destination is created before the dry run**, otherwise rsync prints an unformatted "created directory"
-  line; it is removed again if the dry run fails.
+  line; any stop before the real run removes it again, so "nothing changed" holds and a later `init` of that
+  name is not refused.
 - **Nothing is created when the backup location is missing** (Drive not running, disk not plugged in): for a
   relative `@dest`, `DRIVE_ROOT` must exist; for an absolute or `~/` one, its parent folder.
 - **Real run = the same command plus `--backup --backup-dir=<version folder>`.** If it fails, the version folder
@@ -149,18 +173,21 @@ just before that pull.
 - **Why `base.txt`**: a pull's version is a reverse diff from the state that pull produced, which was the
   backup's state right after the newest push at that moment. Without the base name, that state could not be
   rebuilt once later pushes exist.
-- **Prune never breaks a pull version's restore**: the base is the newest push at pull time, so every push to
-  revert is newer than the pull version; `prune <date>` removes the oldest versions first, in both places, so it
-  removes those pushes only together with the pull version. The base's own folder is not needed, only its name.
+- **Restoring a pull version needs every push made after its base**, not the base's folder, only its name. Run
+  in the same folder, `prune` deletes those pushes only together with the pull version: they are newer than the
+  pull version. Run in another clone or worktree, it cannot delete this folder's pull versions, so it records
+  in `<backup>/.drivesync/pruned.txt` the newest push it deletes, before deleting any; `restore` refuses a pull
+  version whose base is older than that, or is `none` when anything was pruned. Found by a review: the earlier
+  rule ("a missing base older than every push left was pruned") restored a wrong file with no error (run).
 - **Everything to apply is checked before any change**: each version has `added.txt`; a pull version's
   `base.txt` holds a version name or `none` (anything else is refused: an empty base would select every push);
   its base is not marked undone; and every path the versions would touch is inside today's listed paths. The
   pull of step 1 covers only the listed paths, so a file under a path no longer listed would be overwritten or
   deleted with no version kept.
-- **A base whose folder is gone was pruned or undone**: a pruned base is older than every push version left
-  (prune removes the oldest first); one that is not was undone, by `undo` run from another clone or worktree of
-  the project, which cannot mark this folder's versions: refused. (Inferred limit: with no push version left at
-  all, the two cannot be told apart; the base is then taken as pruned.)
+- **A base whose folder is gone, and that is not the one `pruned.txt` names, was undone**, by `undo` run from
+  another clone or worktree, which cannot mark this folder's versions: refused. A backup pruned by a drivesync
+  older than `pruned.txt` has none, so its pull versions with a pruned base are refused too (they can still be
+  opened directly).
 - **Once its pull has saved your files, restore names that version**, at once and in any later error: a restore
   stopped halfway and rerun would otherwise save the half-restored state and name that one.
 - **Refused**: a name not shaped like a version; a name in neither versions folder; a name in both (ambiguous:
@@ -196,6 +223,8 @@ just before that pull.
   version (UTC), in the backup and the project.** Version names sort in time order, so both are one text
   comparison; a day alone sorts before that day's names, so it means "before that day". A version name allows a
   cut inside a day. Anything else is refused: compared as text, `prune foo` would select every folder.
+- **Pull versions are deleted first, then pushes, oldest first**, so a prune that stops halfway leaves no pull
+  version whose pushes are gone; `pruned.txt` is written before any push is deleted, for the other folders.
 - **`prune undone` deletes the pull versions marked undone**, which `restore` refuses. Deleting a pull version
   never breaks another restore: pull versions do not depend on each other.
 - **Lossy, so it asks**, listing each folder and its size. It reports how many folders it actually deleted and
@@ -251,6 +280,8 @@ just before that pull.
   language. Read with `read -e` without `-r`, because a path dragged from the Finder escapes spaces with `\`;
   trailing spaces and surrounding quotes are removed, `~/` is expanded. **A relative path is refused**: drivesync
   runs from any folder, so it would mean a different folder each time.
+- **It says what it replaces**: a global `core.hooksPath` naming another folder (its hooks stop running), and a
+  hook in `~/.githooks` of the same name that is not drivesync's (it does not mention drivesync).
 - **Config values are written with `printf %q`**, so a path holding `"`, `$` or a backquote still loads.
 - **The global ignore file is the one git reads**: `git config --global --type=path --get core.excludesFile`
   (`--type=path` expands `~`), else `${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore` (git's default). The line
@@ -261,7 +292,11 @@ just before that pull.
 
 - A deleted empty folder is kept in no version folder.
 - A file created between the dry run and the real run is copied but missing from `added.txt`.
-- Listed symlinks and names holding a newline or a backslash are refused.
+- Symlinks in listed paths are refused, and names rsync prints escaped (a newline, bytes that are not UTF-8,
+  `\#`).
+- A case-only rename (`a.txt` to `A.txt`, on a case-insensitive disk) is printed as one deletion; the backup ends
+  with `A.txt` and `undo` puts `a.txt` back (run).
+- `undo` of a first push leaves the folders above a nested listed path, empty, in the backup.
 - Removing a line from `.drivesync-include` leaves that path in the backup, unversioned, and `restore` refuses a
   version touching it (it would change files no version keeps).
 - A tool that rewrites identical files with new dates makes every push copy them and keep a version of each.
