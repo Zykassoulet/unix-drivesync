@@ -44,7 +44,8 @@ given; "inferred" marks a reason not recorded at the time.
     side's folder with a link, or copy its content, depending on a trailing slash (run 2026-12-23).
 - **A listed path missing in the source stops push or pull before any change**, naming the path and the side.
   To stop backing up a path, remove its line (its copy then stays in the backup, unversioned: a stated limit).
-- **A file that lists nothing stops push and pull** ("lists nothing to back up").
+- **A file that lists nothing stops push and pull** ("lists nothing to back up"); `versions`, `restore`, `undo`
+  and `prune` still work, so old versions can be listed and pruned after unlisting everything.
 - **The former name `.drivesync` is an error naming the file to rename; there is no fallback.** A file named
   `.drivesync` would also block creating the `.drivesync/` folder.
 - **`.drivesync.example` was deleted**: `drivesync init` writes the same commented file, and the example would
@@ -83,8 +84,11 @@ given; "inferred" marks a reason not recorded at the time.
   interrupted run leaves no half-written file, and a retry lists only the rest (run 2026-12-23).
 - **A pull's version also holds `base.txt`**: the name of the newest push version at the time of the pull, or
   `none`. Why: see "Restore".
-- **A version folder is created only when something changed**, after the dry run, with `mkdir` (no `-p`): two
-  runs in the same second stop instead of mixing into one folder. A stop before that leaves nothing behind.
+- **A version folder is created only when something changed**, after the dry run. Its name is the UTC
+  second; a name already used in either versions folder (the backup's or the project's) makes it wait for the
+  next second, three tries at most, then stop: two versions with one name would mix into one folder, and a push
+  and a pull with the same name (a restore's pull followed by a push) could not be told apart by `restore`. A
+  stop before that leaves nothing behind.
 - **Only folders named `YYYY-MM-DD_HH-MM-SS` are versions**; every command ignores anything else in
   `.drivesync/`. Names are UTC, and `versions` and `prune` say so.
 - **`<ROOT>/.drivesync/` is never committed: `install.sh` adds `.drivesync/` to git's global ignore list**, so no
@@ -148,8 +152,17 @@ just before that pull.
 - **Prune never breaks a pull version's restore**: the base is the newest push at pull time, so every push to
   revert is newer than the pull version; `prune <date>` removes the oldest versions first, in both places, so it
   removes those pushes only together with the pull version. The base's own folder is not needed, only its name.
-- **Everything to apply is checked before any change**: each push version has `added.txt`, a pull version has
-  `base.txt` and `added.txt`, and its base is not marked undone.
+- **Everything to apply is checked before any change**: each version has `added.txt`; a pull version's
+  `base.txt` holds a version name or `none` (anything else is refused: an empty base would select every push);
+  its base is not marked undone; and every path the versions would touch is inside today's listed paths. The
+  pull of step 1 covers only the listed paths, so a file under a path no longer listed would be overwritten or
+  deleted with no version kept.
+- **A base whose folder is gone was pruned or undone**: a pruned base is older than every push version left
+  (prune removes the oldest first); one that is not was undone, by `undo` run from another clone or worktree of
+  the project, which cannot mark this folder's versions: refused. (Inferred limit: with no push version left at
+  all, the two cannot be told apart; the base is then taken as pruned.)
+- **Once its pull has saved your files, restore names that version**, at once and in any later error: a restore
+  stopped halfway and rerun would otherwise save the half-restored state and name that one.
 - **Refused**: a name not shaped like a version; a name in neither versions folder; a name in both (ambiguous:
   open them directly).
 
@@ -167,6 +180,8 @@ just before that pull.
   would put it inside, silently, so a real folder at a file's place stops `undo`; a symlink to a folder would
   make `mv`/`cp` write inside its target, and `cp` cannot overwrite a read-only file, so the old entry is
   removed first (`restore` uses the same code, with copy instead of move).
+- **A file that cannot be removed stops `undo` and `restore`**, naming it and saying to rerun once it is fixed:
+  going on would put a saved file back beside it, or report the backup or project restored while it is not.
 - **A version folder without `added.txt` is refused** (by `undo` and `restore`), instead of being erased after
   removing nothing.
 - **Pull versions based on the undone push are marked, not deleted**: `base.txt` becomes `undone <push>`. The
@@ -177,8 +192,10 @@ just before that pull.
 
 ## Prune
 
-- **`prune <YYYY-MM-DD>` deletes the version folders older than that day (UTC), in the backup and the project.**
-  Any other date format is refused: compared as text, `prune foo` would select every folder.
+- **`prune <YYYY-MM-DD>` or `prune <version name>` deletes the version folders older than that day or that
+  version (UTC), in the backup and the project.** Version names sort in time order, so both are one text
+  comparison; a day alone sorts before that day's names, so it means "before that day". A version name allows a
+  cut inside a day. Anything else is refused: compared as text, `prune foo` would select every folder.
 - **`prune undone` deletes the pull versions marked undone**, which `restore` refuses. Deleting a pull version
   never breaks another restore: pull versions do not depend on each other.
 - **Lossy, so it asks**, listing each folder and its size. It reports how many folders it actually deleted and
@@ -245,8 +262,8 @@ just before that pull.
 - A deleted empty folder is kept in no version folder.
 - A file created between the dry run and the real run is copied but missing from `added.txt`.
 - Listed symlinks and names holding a newline or a backslash are refused.
-- Removing a line from `.drivesync-include` leaves that path in the backup, unversioned; `restore` no longer
-  covers it.
+- Removing a line from `.drivesync-include` leaves that path in the backup, unversioned, and `restore` refuses a
+  version touching it (it would change files no version keeps).
 - A tool that rewrites identical files with new dates makes every push copy them and keep a version of each.
 - `<ROOT>/.drivesync/` is hidden from git only.
 - An orphan branch's checkout runs the clone pull.

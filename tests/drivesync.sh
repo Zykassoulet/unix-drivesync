@@ -246,6 +246,65 @@ out=$(ds restore "${vo[0]}"); rc=$?; check "restore across a version without add
 AB="$T/absproj"; newproj "$AB" "$T/absdest"; cd "$AB"; echo z > resources/z
 out=$(ds push); check "absolute @dest: backup in that folder" '[ -f "$T/absdest/resources/z" ]' "$out"
 
+# ---- second review: restore safety, base checks, rm failures, nothing listed, version names ---------------------------
+# A path no longer listed: restore must not touch it.
+UL="$T/unlisted"; rm -rf "$UL"; mkdir -p "$UL/resources" "$UL/other"; cd "$UL"
+printf '@dest unlisted\nresources/\nother/\n' > .drivesync-include; echo r > resources/r; echo v1 > other/doc
+ds push >/dev/null; sleep 1; echo v2-longer > other/doc; echo n > other/new; ds push >/dev/null; sleep 1
+vu2=$(ls "$B/unlisted/.drivesync" | tail -n1)
+printf '@dest unlisted\nresources/\n' > .drivesync-include; echo precious > other/doc
+out=$(ds restore "$vu2"); rc=$?
+check "restore touching a path no longer listed: refused, nothing changed" \
+  '[ $rc -ne 0 ] && [[ "$out" == *"no longer listed"* && "$out" == *"other/doc"* ]] && [ "$(cat other/doc)" = precious ] && [ -f other/new ] && [ ! -d .drivesync ]' "$out"
+
+# A pull version whose base was undone from another folder of the same project (unmarked here).
+UA="$T/undoneA"; newproj "$UA" undoneshared; cd "$UA"
+echo 0 > resources/a; ds push >/dev/null; sleep 1; echo one > resources/one; ds push >/dev/null; sleep 1
+echo local > resources/a; ds pull >/dev/null; L=$(ls .drivesync | tail -n1); sleep 1
+UW="$T/undoneW"; rm -rf "$UW"; mkdir -p "$UW"; cp .drivesync-include "$UW/"; cd "$UW"; out=$(yes_ds undo); cd "$UA"
+out=$(ds restore "$L"); rc=$?
+check "restore of a pull version whose base was undone elsewhere: refused before any change" \
+  '[ $rc -ne 0 ] && [[ "$out" == *"undo erased"* ]] && [ $(ls .drivesync | wc -l) -eq 1 ] && [ "$(cat resources/a)" = 0 ]' "$out"
+
+# Malformed base.txt.
+echo garbage > ".drivesync/$L/base.txt"; out=$(ds restore "$L"); rc=$?
+check "restore with a malformed base.txt: refused" '[ $rc -ne 0 ] && [[ "$out" == *"not a version name"* ]]' "$out"
+: > ".drivesync/$L/base.txt"; out=$(ds restore "$L"); rc=$?
+check "restore with an empty base.txt: refused" '[ $rc -ne 0 ] && [[ "$out" == *"not a version name"* ]]' "$out"
+
+# A deletion that fails stops restore, and the error says where the local files went.
+RF="$T/rmfail"; newproj "$RF" rmfail; cd "$RF"
+mkdir resources/ro; echo a > resources/ro/a; echo x > resources/x; ds push >/dev/null; sleep 1
+echo b > resources/ro/b; chmod 555 resources/ro; ds push >/dev/null; sleep 1; vr=$(ls "$B/rmfail/.drivesync" | tail -n1)   # the backup holds ro/ read-only too
+echo "local edit" > resources/x
+out=$(ds restore "$vr"); rc=$?; chmod 755 resources/ro "$B/rmfail/resources/ro"
+check "restore whose deletion fails: stops with an error, not reported as restored" \
+  '[ $rc -ne 0 ] && [[ "$out" == *"could not remove"* ]] && [[ "$out" != *"restored the backup"* ]]' "$out"
+check "restore stopped halfway: the error says where the local files went" \
+  '[[ "$out" == *"could not remove"*"your files from before this restore are in"* ]] && [ "$(cat .drivesync/$(ls .drivesync | tail -n1)/resources/x)" = "local edit" ]' "$out"
+
+# Nothing listed: push says so, the other commands still work.
+NL="$T/nolist"; newproj "$NL" nolist; cd "$NL"; echo z > resources/z; ds push >/dev/null
+printf '@dest nolist\n' > .drivesync-include
+out=$(ds versions); rc=$?; check "nothing listed: versions still works" '[ $rc -eq 0 ] && [[ "$out" == *"pushes (backup)"* ]]' "$out"
+out=$(ds push); rc=$?; check "nothing listed: push says to add paths" '[ $rc -ne 0 ] && [[ "$out" == *"lists nothing"* ]]' "$out"
+
+# A version name already used in the other versions folder (restore's pull then a push in the same second).
+SS="$T/samename"; newproj "$SS" samename; cd "$SS"; echo 1 > resources/a; ds push >/dev/null
+mkdir -p ".drivesync/2030-01-01_00-00-00"; echo 22 > resources/a
+out=$(PATH="$T/fakebin:$PATH" "$DS" push 2>&1); rc=$?
+check "version name used in the project's folder: the push waits, then stops; backup unchanged" \
+  '[ $rc -ne 0 ] && [[ "$out" == *"already used"* ]] && [ "$(cat "$B/samename/resources/a")" = 1 ]' "$out"
+
+# prune by version name.
+PV="$T/prunename"; newproj "$PV" prunename; cd "$PV"
+echo 1 > resources/a; ds push >/dev/null; sleep 1; echo 22 > resources/a; ds push >/dev/null; sleep 1; echo 333 > resources/a; ds push >/dev/null
+pv=($(ls "$B/prunename/.drivesync"))
+out=$(yes_ds prune "${pv[1]}")
+check "prune <version name>: deletes the older versions only" \
+  '[ ! -d "$B/prunename/.drivesync/${pv[0]}" ] && [ -d "$B/prunename/.drivesync/${pv[1]}" ] && [ -d "$B/prunename/.drivesync/${pv[2]}" ]' "$out"
+out=$(ds prune 2026-12-23_1); rc=$?; check "prune with a malformed version name: refused" '[ $rc -ne 0 ]' "$out"
+
 # ---- base missing --------------------------------------------------------------------------------------------------------
 M="$T/basemissing"; newproj "$M" "/nonexistent/where/x"; cd "$M"
 out=$(ds push); rc=$?; check "backup location missing: error, nothing created" '[ $rc -ne 0 ] && [[ "$out" == *"not found"* ]]' "$out"

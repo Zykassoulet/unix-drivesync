@@ -46,7 +46,7 @@ repository or not.
 | `drivesync versions` | Lists the version folders (pushes in the backup, pulls in the project) with their sizes. |
 | `drivesync restore <version>` | Brings the project back to a version: a push's (the backup just before that push) or a pull's (your files just before that pull). Your current files go to a new pull version first, so restoring that one undoes the restore. |
 | `drivesync undo` | Erases the last push from the backup (asks first). Then `drivesync pull` brings the project back too. |
-| `drivesync prune <YYYY-MM-DD>` | Deletes the version folders older than that day, UTC (asks first). |
+| `drivesync prune <YYYY-MM-DD or version>` | Deletes the version folders older than that day, or than that version as `versions` prints it (UTC; asks first). |
 | `drivesync prune undone` | Deletes the pull versions that can no longer be restored because `undo` erased their base push (asks first). |
 
 An old version of a file can also be opened directly from its version folder. Each version folder holds
@@ -61,8 +61,8 @@ be lost and go on only when you type `yes`.
 - A deleted empty folder is kept in no version folder.
 - A file created during a push, between rsync's dry run and the copy, is copied but missing from `added.txt`.
 - Listed paths that are symlinks are refused. Names holding a newline or a backslash are refused.
-- Removing a line from `.drivesync-include` leaves that path in the backup, unversioned, and `restore` no longer
-  covers it.
+- Removing a line from `.drivesync-include` leaves that path in the backup, unversioned, and `restore` refuses a
+  version touching it.
 - A tool that rewrites identical files with new dates makes every push copy them and keep a version of each.
 - `<project>/.drivesync/` is hidden from git only: bundlers and file watchers that scan the project see it.
 - Leaving a branch that has no commit yet (after `git checkout --orphan`) also runs the clone pull: git reports
