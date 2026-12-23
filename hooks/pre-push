@@ -1,4 +1,6 @@
 #!/bin/sh
-# git push -> back up to Drive
+# git push -> back up to the backup folder, in drivesync projects only (core.hooksPath is global: this runs in
+# every repository; git runs it from the repository's root).
+[ -f .drivesync-include ] || exit 0
 "$HOME/bin/drivesync" push </dev/null
 exit 0

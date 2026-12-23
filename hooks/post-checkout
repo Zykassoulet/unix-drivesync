@@ -1,4 +1,8 @@
 #!/bin/sh
-# git clone / branch switch -> restore from Drive ($3 = 1 means a branch checkout)
-[ "$3" = "1" ] && "$HOME/bin/drivesync" pull
+# git clone -> restore from the backup folder, in drivesync projects only. Only on a clone: git then passes a
+# previous HEAD made only of zeros ($1; 40 zeros, 64 in a SHA-256 repository). A branch switch passes the
+# previous commit and runs nothing. git runs this from the new work tree's root.
+case "$1" in *[!0]*) exit 0 ;; esac
+[ -f .drivesync-include ] || exit 0
+"$HOME/bin/drivesync" pull
 exit 0

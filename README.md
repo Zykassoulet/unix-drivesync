@@ -1,23 +1,68 @@
 # drivesync
 
-Backs up a repo's large folders (not tracked by git) to Google Drive, or any other folder.
+Backs up a project's large folders (not tracked by git) to a backup folder: Google Drive's folder on disk, an
+external disk, any folder. The backup stays a plain copy you can browse, and every file a push or a pull
+replaces or deletes is kept, so nothing is lost by mistake.
 
-- `git push` copies them to the backup.
-- `git clone` / `git pull` copy them back.
+- `git push` backs them up (`drivesync push`).
+- `git clone` restores them (`drivesync pull`). After that, run `drivesync pull` yourself when needed: `git pull`
+  and switching branches do not.
 
-## Install (once)
+One machine uses each project's backup. drivesync does not handle several machines writing or reading the same
+backup.
+
+## Install (once per Mac, and again after updating drivesync)
 
     bash install.sh
 
+It installs the original rsync with Homebrew (Apple's `/usr/bin/rsync` cannot keep versions), asks for the
+backup folder the first time, installs the script in `~/bin` and the git hooks in `~/.githooks`, and adds
+`.drivesync/` to git's global ignore list.
+
 Settings are in `~/.config/drivesync/config`:
-- `DRIVE_ROOT`: default backup folder (`Drive partagés/Ora/Animations ORA/Développements/backups/apps-resources`)
-- `MIRROR=1`: files deleted locally are also deleted in the backup on push (set to 0 to keep them)
+- `DRIVE_ROOT`: the backup folder. For Ora, the folder `Ora/Animations ORA/Développements/backups/apps-resources`
+  of the shared drives, on a Mac for example
+  `~/Library/CloudStorage/GoogleDrive-<account>/Drive partagés/Ora/Animations ORA/Développements/backups/apps-resources`
+  (`Shared drives` instead of `Drive partagés` on a Mac in English).
+- `RSYNC`: the rsync drivesync uses.
 
-## Use in a repo
+## Use in a project
 
-1. Create a `.drivesync` file at the repo root (see `drivesync.example`) and commit it.
-2. Add the same folders to `.gitignore`.
+1. In the project's folder, run `drivesync init`. It creates `.drivesync-include`, listing `resources/` and
+   naming the backup folder after the project's folder (`@dest <name>`, below `DRIVE_ROOT`). Edit it if needed:
+   one folder or file per line, and `@dest` relative to `DRIVE_ROOT`, absolute, or `~/...`.
+2. Commit `.drivesync-include`, and add the listed folders to `.gitignore`.
 
-Manual commands, inside a repo: `drivesync push`, `drivesync pull`.
+The project is the folder holding `.drivesync-include`: commands work from any of its subfolders, in a git
+repository or not.
 
-Note: git now uses `~/.githooks` for all repos, so hooks in a repo's own `.git/hooks` no longer run.
+## Commands
+
+| Command | What it does |
+|---|---|
+| `drivesync push` | Makes the backup equal to the project, deletions included. What it replaces or deletes goes to `<backup>/.drivesync/<UTC time>/`. |
+| `drivesync pull` | Makes the project equal to the backup. What it replaces or deletes goes to `<project>/.drivesync/<UTC time>/`. |
+| `drivesync versions` | Lists the version folders (pushes in the backup, pulls in the project) with their sizes. |
+| `drivesync restore <version> <folder>` | Writes into an empty folder the state from just before that push. |
+| `drivesync undo` | Erases the last push from the backup (asks first). Then `drivesync pull` brings the project back too. |
+| `drivesync prune <YYYY-MM-DD>` | Deletes the version folders older than that day, UTC (asks first). |
+
+An old version of a file is opened directly from its version folder. Each version folder also holds
+`added.txt`, the files that push or pull added. Push and pull print each file they replaced, deleted or added
+(only a summary when everything is new, as on a clone). `undo` and `prune` delete for good: they list what will
+be lost and go on only when you type `yes`.
+
+## Limits
+
+- A deleted empty folder is kept in no version folder.
+- A file created during a push, between rsync's dry run and the copy, is copied but missing from `added.txt`.
+- Listed paths that are symlinks are refused. Names holding a newline or a backslash are refused.
+- Removing a line from `.drivesync-include` leaves that path in the backup, unversioned, and `restore` no longer
+  covers it.
+- A tool that rewrites identical files with new dates makes every push copy them and keep a version of each.
+- `<project>/.drivesync/` is hidden from git only: bundlers and file watchers that scan the project see it.
+- Leaving a branch that has no commit yet (after `git checkout --orphan`) also runs the clone pull: git reports
+  that branch's missing commit as zeros, as on a clone. Nothing is lost (your files go to `.drivesync/`).
+- git now uses `~/.githooks` for all repositories, so hooks in a repository's own `.git/hooks` no longer run.
+- When the backup folder is missing (Drive not running, disk not plugged in), drivesync says so, but the git push
+  still goes through.

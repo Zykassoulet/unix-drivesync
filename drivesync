@@ -1,32 +1,25 @@
 #!/usr/bin/env bash
-# drivesync — copy the folders listed in a repo's .drivesync file to/from Google Drive.
-#   drivesync push   repo  -> Drive
-#   drivesync pull   Drive -> repo (keeps local files that are newer)
+# drivesync — back up the folders a project lists in .drivesync-include to a backup folder, keeping every
+# version a push or a pull replaces or deletes. Works in any folder, git repository or not.
+#
+#   drivesync init                      create .drivesync-include here
+#   drivesync push                      project -> backup; old versions in <backup>/.drivesync/<UTC time>/
+#   drivesync pull                      backup -> project; old versions in <project>/.drivesync/<UTC time>/
+#   drivesync versions                  list the version folders and their sizes
+#   drivesync restore <version> <dir>   write the state from just before push <version> into the empty <dir>
+#   drivesync undo                      erase the last push from the backup (asks first)
+#   drivesync prune <YYYY-MM-DD>        delete the version folders older than that day, UTC (asks first)
+#
+# Requires bash 3.2+ and the original rsync (3.x, path in the config). Apple's /usr/bin/rsync (openrsync)
+# silently ignores --delete when --backup is given, so it cannot keep versions.
 
-source "$HOME/.config/drivesync/config"    # sets DRIVE_ROOT and MIRROR
-MODE="${1:-push}"
+CONFIG="$HOME/.config/drivesync/config"
+INCLUDE=".drivesync-include"
+VERSIONS=".drivesync"                                  # versions folder, in the backup and in the project
+STAMP_GLOB='[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
 
-REPO="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
-LIST="$REPO/.drivesync"
-[ -f "$LIST" ] || exit 0
-
-# Destination, from the "@dest" line of .drivesync:
-#   no @dest             -> DRIVE_ROOT/<repo folder name>
-#   @dest Clients/SAS    -> DRIVE_ROOT/Clients/SAS
-#   @dest /path or ~/... -> that exact folder (any folder: Drive, external disk...)
-SUB="$(sed -n 's/^@dest[[:space:]]*//p' "$LIST" | head -n1 | sed 's/[[:space:]]*$//')"
-case "$SUB" in
-  "")    DEST="$DRIVE_ROOT/$(basename "$REPO")"; BASE="$DRIVE_ROOT" ;;
-  /*)    DEST="$SUB";                 BASE="$(dirname "$DEST")" ;;
-  "~/"*) DEST="$HOME/${SUB#\~/}";     BASE="$(dirname "$DEST")" ;;
-  *)     DEST="$DRIVE_ROOT/$SUB";     BASE="$DRIVE_ROOT" ;;
-esac
-
-# Don't create anything if the backup location is missing (Drive not running, disk not plugged in)
-[ -d "$BASE" ] || { echo "drivesync: $BASE not found, skipped"; exit 0; }
-
-# File size in bytes (stat options differ between macOS and Linux)
-if [ "$(uname)" = "Darwin" ]; then fsize() { stat -f %z "$1"; }; else fsize() { stat -c %s "$1"; }; fi
+say() { printf 'drivesync: %s\n' "$*"; }
+die() { printf 'drivesync: %s\n' "$*" >&2; exit 1; }
 
 # 1234567 -> "1.2 MB"
 human() {
@@ -35,42 +28,285 @@ human() {
     if (i == 1) printf "%d %s", b, u[i]; else printf "%.1f %s", b, u[i] }'
 }
 
-[ "$MODE" = "pull" ] && echo "drivesync: restoring from $DEST" || echo "drivesync: backing up to $DEST"
+# Size of a folder in bytes (du counts 1024-byte blocks: an approximation, enough for a listing)
+dir_bytes() { echo $(( $(du -sk "$1" | cut -f1) * 1024 )); }
 
-grep -v -e '^#' -e '^@' -e '^[[:space:]]*$' "$LIST" | while read -r path; do
-  path="${path%/}"
-  if [ "$MODE" = "pull" ]; then
-    src="$DEST/$path"; dst="$REPO/$path"; opts="--update"
-  else
-    src="$REPO/$path"; dst="$DEST/$path"; opts=""
-    [ "$MIRROR" = "1" ] && opts="--delete"   # files deleted locally are deleted in the backup too
-  fi
-  [ -e "$src" ] || { echo "drivesync:   $path: not found, skipped"; continue; }
-  mkdir -p "$(dirname "$dst")"
+# The only way drivesync deletes without keeping a version: shows $1 (what is lost) and returns only when the
+# user types "yes" on the terminal. Opening /dev/tty is the test for a terminal: [ -r /dev/tty ] answers yes
+# even without one, and hooks run with stdin from /dev/null while a terminal exists.
+confirm_loss() {
+  printf '%s\n' "$1"
+  { exec 3</dev/tty; } 2>/dev/null || die "no terminal to confirm on; nothing changed"
+  printf 'These are deleted for good. Type yes to go on: ' >/dev/tty
+  local answer; IFS= read -r answer <&3; exec 3<&-
+  [ "$answer" = yes ] || die "cancelled; nothing changed"
+}
 
-  # -v makes rsync list each file it copies ("deleting ..." for deletions)
-  out="$(rsync -av $opts --exclude=.DS_Store "$src" "$(dirname "$dst")/" 2>&1)" \
-    || { echo "drivesync:   $path: FAILED"; echo "$out"; continue; }
+usage() {
+  sed -n '5,11s/^# //p' "$0" >&2
+  exit 1
+}
 
-  # Count the copied files and add up their sizes
-  files=0; bytes=0; deleted=0
-  while IFS= read -r line; do
-    case "$line" in
-      "deleting "*) deleted=$((deleted + 1)) ;;
-      *) f="$(dirname "$dst")/$line"
-         if [ -n "$line" ] && [ -f "$f" ]; then
-           files=$((files + 1)); bytes=$((bytes + $(fsize "$f")))
-         fi ;;
-    esac
-  done <<< "$out"
+CMD="${1:-}"
+[ $# -gt 0 ] && shift
+case "$CMD" in init|push|pull|versions|restore|undo|prune) ;; *) usage ;; esac
 
-  if [ "$files" -eq 0 ] && [ "$deleted" -eq 0 ]; then
-    echo "drivesync:   $path: already up to date"
-  else
-    msg="$files file(s) copied, $(human "$bytes")"
-    [ "$deleted" -gt 0 ] && msg="$msg, $deleted deleted"
-    echo "drivesync:   $path: $msg"
-  fi
+# ---- Config: DRIVE_ROOT, RSYNC ---------------------------------------------------------------------------------
+[ -f "$CONFIG" ] || die "no config at $CONFIG: run install.sh"
+source "$CONFIG"
+[ -n "${DRIVE_ROOT:-}" ] || die "DRIVE_ROOT is not set in $CONFIG: run install.sh"
+[ -n "${RSYNC:-}" ] && [ -x "$RSYNC" ] || die "RSYNC is not set in $CONFIG, or not executable: run install.sh"
+"$RSYNC" --version 2>/dev/null | head -n1 | grep -q openrsync \
+  && die "$RSYNC is openrsync, which cannot keep versions: run install.sh"
+
+# ---- init: runs outside a project ------------------------------------------------------------------------------
+if [ "$CMD" = init ]; then
+  [ -e "$INCLUDE" ] && die "$PWD/$INCLUDE already exists"
+  name="$(basename "$PWD")"
+  # Two projects in folders with the same name would share one backup.
+  [ -e "$DRIVE_ROOT/$name" ] \
+    && die "$DRIVE_ROOT/$name already exists: write $INCLUDE by hand with another @dest"
+  cat > "$INCLUDE" <<EOF
+# Folders and files to back up, one per line, relative to this file's folder. Git-ignore them too.
+resources/
+
+# Required: the backup folder, relative to DRIVE_ROOT (the folder install.sh asked for), absolute, or ~/...
+@dest $name
+EOF
+  say "created $PWD/$INCLUDE, backup folder: $DRIVE_ROOT/$name"
+  say "next: commit $INCLUDE, git-ignore resources/, and create it before the first push"
+  exit 0
+fi
+
+# ---- Project: the nearest folder holding .drivesync-include, from here up ------------------------------------------
+ROOT="$PWD"
+while [ ! -f "$ROOT/$INCLUDE" ]; do
+  [ -f "$ROOT/.drivesync" ] && die "$ROOT/.drivesync: rename it to $INCLUDE (the file's new name)"
+  [ "$ROOT" = / ] && die "not a drivesync project: no $INCLUDE in $PWD or its parents"
+  ROOT="$(dirname "$ROOT")"
 done
+# A file named .drivesync would also block creating the versions folder.
+[ -f "$ROOT/.drivesync" ] && die "$ROOT/.drivesync: remove it (replaced by $INCLUDE)"
 
-exit 0   # never block git
+# ---- .drivesync-include: listed paths (PATHS) and @dest (DEST) ----------------------------------------------------
+PATHS=()
+SUB=""
+while IFS= read -r line || [ -n "$line" ]; do
+  line="${line%"${line##*[![:space:]]}"}"                 # trailing spaces
+  case "$line" in
+    "" | "#"*) continue ;;
+    "@dest"*)
+      [ -n "$SUB" ] && die "$ROOT/$INCLUDE: more than one @dest line"
+      SUB="${line#@dest}"; SUB="${SUB#"${SUB%%[![:space:]]*}"}"
+      [ -n "$SUB" ] || die "$ROOT/$INCLUDE: @dest is empty" ;;
+    *)
+      p="${line#./}"; p="${p%/}"
+      case "/$p/" in */../*) die "$ROOT/$INCLUDE: '$line': '..' is not allowed" ;; esac
+      case "$p" in
+        "" | .)        die "$ROOT/$INCLUDE: '$line': the whole project cannot be listed" ;;
+        /*)            die "$ROOT/$INCLUDE: '$line': absolute paths are not allowed" ;;
+        .drivesync*)   die "$ROOT/$INCLUDE: '$line': names starting with .drivesync are drivesync's own" ;;
+        added.txt)     die "$ROOT/$INCLUDE: '$line': added.txt is the name of the version folders' list" ;;
+      esac
+      PATHS+=("$p") ;;
+  esac
+done < "$ROOT/$INCLUDE"
+[ -n "$SUB" ] || die "$ROOT/$INCLUDE: add a line '@dest <backup folder>' (relative to $DRIVE_ROOT, absolute, or ~/...)"
+[ ${#PATHS[@]} -gt 0 ] || die "$ROOT/$INCLUDE lists nothing to back up"
+case "/$SUB/" in */../*) die "$ROOT/$INCLUDE: @dest '$SUB': '..' is not allowed" ;; esac
+case "$SUB" in
+  /*)    DEST="$SUB";                BASE="$(dirname "$SUB")" ;;
+  "~/"*) DEST="$HOME/${SUB#\~/}";    BASE="$(dirname "$DEST")" ;;
+  *)     DEST="$DRIVE_ROOT/$SUB";    BASE="$DRIVE_ROOT" ;;
+esac
+DEST="${DEST%/}"
+# Nothing is created when the backup location itself is missing (Drive not running, disk not plugged in).
+[ -d "$BASE" ] || die "$BASE not found (Drive not running? disk not plugged in?); nothing changed"
+
+# Version folders of a versions directory ($1), oldest first, one per line.
+list_versions() {
+  local v
+  for v in "$1"/$STAMP_GLOB; do [ -d "$v" ] && printf '%s\n' "$v"; done
+}
+
+# ---- copy: push and pull ---------------------------------------------------------------------------------------
+# $1 = push | pull. Makes the destination's listed paths equal to the source's, deletions included, and keeps
+# what it replaces or deletes in <destination>/.drivesync/<UTC time>/, with added.txt listing what it added.
+copy() {
+  local src dst side_src side_dst p
+  if [ "$1" = push ]; then src="$ROOT"; dst="$DEST"; side_src=project; side_dst=backup
+  else                     src="$DEST"; dst="$ROOT"; side_src=backup;  side_dst=project; fi
+  say "$1: $src -> $dst"
+
+  # 1. Listed paths: present in the source, a symlink on neither side (rsync would replace the other side's
+  #    folder with a link, or copy its content, depending on a trailing slash).
+  local missing="" links=""
+  for p in "${PATHS[@]}"; do
+    [ -L "$src/$p" ] && links="$links  $p (in the $side_src)"$'\n'
+    [ -L "$dst/$p" ] && links="$links  $p (in the $side_dst)"$'\n'
+    [ -e "$src/$p" ] || [ -L "$src/$p" ] || missing="$missing  $p"$'\n'
+  done
+  [ -n "$missing" ] && die "missing in the $side_src, nothing changed:"$'\n'"${missing%$'\n'}"
+  [ -n "$links" ] && die "listed paths that are symlinks are not supported, nothing changed:"$'\n'"${links%$'\n'}"
+
+  # 2. The destination (absent before a project's first push)
+  mkdir -p "$dst" || die "cannot create $dst"
+
+  # 3. Dry run: what will be replaced, deleted, added. One rsync call for all listed paths.
+  local args=() filter=(--filter='-p .DS_Store')        # Finder's files: never copied, deleted with their folder
+  for p in "${PATHS[@]}"; do args+=("./$p"); done
+  local dry err
+  dry="$(mktemp)"; err="$(mktemp)"
+  if ! (cd "$src" && "$RSYNC" -naR --delete "${filter[@]}" --out-format='%i %l %n' "${args[@]}" "$dst/") \
+       >"$dry" 2>"$err"; then
+    cat "$err" >&2; rm -f "$dry" "$err"; die "rsync dry run failed; nothing changed"
+  fi
+
+  # Lines: 11 characters of flags, a space, the length, a space, the name (which keeps its own spaces).
+  local line flags rest len name added=() replaced=() deleted=() bytes=0
+  while IFS= read -r line; do
+    flags="${line:0:11}"; rest="${line:12}"; len="${rest%% *}"; name="${rest#* }"
+    case "$flags" in .*) continue ;; esac                 # attributes only (dates of folders...)
+    [ "$name" = "./" ] && continue                        # the destination itself
+    case "$name" in *'\#'*)                               # rsync escapes newlines and backslashes
+      rm -f "$dry" "$err"; die "unsupported character in a name (newline or backslash): $name; nothing changed" ;;
+    esac
+    case "$flags" in
+      "*deleting  ") deleted+=("${name%/}") ;;
+      *+++++++++)    added+=("${name%/}") ;;
+      *)             replaced+=("${name%/}") ;;
+    esac
+    case "$flags" in ">f"*) bytes=$((bytes + len)) ;; esac  # files only: folders report a size too
+  done < "$dry"
+  rm -f "$dry"
+
+  # 4. Nothing to do
+  if [ $(( ${#added[@]} + ${#replaced[@]} + ${#deleted[@]} )) -eq 0 ]; then
+    rm -f "$err"; say "already up to date"; return 0
+  fi
+
+  # 5. Version folder, created only now: an earlier stop leaves nothing behind.
+  local v
+  v="$dst/$VERSIONS/$(date -u +%Y-%m-%d_%H-%M-%S)"
+  mkdir -p "$dst/$VERSIONS"
+  mkdir "$v" 2>/dev/null || { rm -f "$err"; die "$v already exists (two runs in the same second?); nothing changed"; }
+  : > "$v/added.txt"
+  for p in ${added[@]+"${added[@]}"}; do printf '%s\n' "$p" >> "$v/added.txt"; done
+
+  # 6. Real run. If it fails halfway, the version folder is still usable: added.txt is already complete.
+  if ! (cd "$src" && "$RSYNC" -aR --delete "${filter[@]}" --backup --backup-dir="$v" "${args[@]}" "$dst/") \
+       >/dev/null 2>"$err"; then
+    cat "$err" >&2; rm -f "$err"; die "rsync failed; what was copied so far has its old versions in $v"
+  fi
+  rm -f "$err"
+
+  # 7. What changed. A first push or a clone adds everything: only the summary then.
+  if [ $(( ${#replaced[@]} + ${#deleted[@]} )) -gt 0 ]; then
+    for p in ${replaced[@]+"${replaced[@]}"}; do say "  replaced $p"; done
+    for p in ${deleted[@]+"${deleted[@]}"};   do say "  deleted  $p"; done
+    for p in ${added[@]+"${added[@]}"};       do say "  added    $p"; done
+  fi
+  say "${#replaced[@]} replaced, ${#deleted[@]} deleted, ${#added[@]} added, $(human $bytes) copied; old versions in $v"
+}
+
+# ---- versions ------------------------------------------------------------------------------------------------------
+show_versions() {  # $1 = versions directory, $2 = title
+  local list v b total=0 n=0
+  say "$2 ($1), newest first, UTC:"
+  list="$(list_versions "$1")"
+  if [ -z "$list" ]; then say "  none"; return; fi
+  while IFS= read -r v; do
+    b=$(dir_bytes "$v"); total=$((total + b)); n=$((n + 1))
+    say "  $(basename "$v")  $(human $b)"
+  done <<< "$(printf '%s\n' "$list" | sort -r)"
+  say "  $n version(s), $(human $total)"
+}
+
+# Undoes, in folder $2, what version folder $1 did: removes what it added (files and links, then folders
+# deepest first, each after the .DS_Store the Finder may have put in it), then puts back what it replaced or
+# deleted. $3 = move (undo: the version's files go back) or copy (restore: the version is kept).
+revert_version() {
+  local v="$1" target="$2" mode="$3" p f
+  local folders=()
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    if [ -d "$target/$p" ] && [ ! -L "$target/$p" ]; then folders+=("$p")
+    else rm -f "$target/$p"; fi
+  done < "$v/added.txt"
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    rm -f "$target/$p/.DS_Store"
+    rmdir "$target/$p" 2>/dev/null || die "$target/$p is not empty; stopped (rerun once it is fixed)"
+  done <<< "$(for p in ${folders[@]+"${folders[@]}"}; do printf '%s\n' "$p"; done | sort -r)"
+  # Saved files go back one by one: moving a file onto a folder would put it inside, silently.
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    f="${f#./}"
+    if [ -d "$target/$f" ] && [ ! -L "$target/$f" ]; then
+      die "a folder stands where $target/$f goes back; stopped (rerun once it is fixed)"
+    fi
+    mkdir -p "$(dirname "$target/$f")"
+    if [ "$mode" = move ]; then mv -f "$v/$f" "$target/$f"; else cp -pPR "$v/$f" "$target/$f"; fi \
+      || die "could not put back $f; stopped"
+  done <<< "$(cd "$v" && find . \( -type f -o -type l \) ! -path ./added.txt)"
+}
+
+# ---- Commands ------------------------------------------------------------------------------------------------------
+case "$CMD" in
+  push) copy push ;;
+  pull) copy pull ;;
+
+  versions)
+    show_versions "$DEST/$VERSIONS" "pushes (backup)"
+    show_versions "$ROOT/$VERSIONS" "pulls (project)" ;;
+
+  restore)
+    [ $# -eq 2 ] || die "usage: drivesync restore <version> <empty folder>"
+    want="$1"; out="${2%/}"
+    case "$want" in $STAMP_GLOB) ;; *) die "'$want' is not a version name (see drivesync versions)" ;; esac
+    [ -d "$DEST/$VERSIONS/$want" ] || die "no push version $want in $DEST/$VERSIONS (a pull's version is opened directly)"
+    if [ -e "$out" ]; then
+      [ -d "$out" ] && [ -z "$(ls -A "$out")" ] || die "$out is not an empty folder"
+    else mkdir -p "$out" || die "cannot create $out"; fi
+    out="$(cd "$out" && pwd)"
+    args=(); for p in "${PATHS[@]}"; do args+=("./$p"); done
+    (cd "$DEST" && "$RSYNC" -aR --filter='-p .DS_Store' "${args[@]}" "$out/") || die "copy from $DEST failed"
+    # Undo each push from the newest down to $want, in $out only.
+    while IFS= read -r v; do
+      revert_version "$v" "$out" copy
+      [ "$(basename "$v")" = "$want" ] && break
+    done <<< "$(list_versions "$DEST/$VERSIONS" | sort -r)"
+    say "restored the state from just before push $want into $out: $(find "$out" -type f | wc -l | tr -d ' ') file(s), $(human "$(dir_bytes "$out")")" ;;
+
+  undo)
+    v="$(list_versions "$DEST/$VERSIONS" | tail -n1)"
+    [ -n "$v" ] || die "nothing to undo: no version in $DEST/$VERSIONS"
+    saved="$(cd "$v" && find . \( -type f -o -type l \) ! -path ./added.txt | sed 's#^\./##')"
+    lost="drivesync: undo of the push of $(basename "$v") (UTC) in $DEST. Lost for good:"
+    while IFS= read -r p; do [ -n "$p" ] && lost="$lost"$'\n'"  added by that push: $p"; done < "$v/added.txt"
+    while IFS= read -r p; do
+      [ -n "$p" ] && [ -e "$DEST/$p" ] && lost="$lost"$'\n'"  current version of:  $p"
+    done <<< "$saved"
+    confirm_loss "$lost"
+    revert_version "$v" "$DEST" move
+    while IFS= read -r p; do [ -n "$p" ] && say "  removed  $p"; done < "$v/added.txt"
+    while IFS= read -r p; do [ -n "$p" ] && say "  put back $p"; done <<< "$saved"
+    rm -rf "$v"
+    say "erased the push of $(basename "$v") from $DEST"
+    say "this project still holds that change: run drivesync pull (it keeps your files in $ROOT/$VERSIONS),"
+    say "otherwise the next push puts it back" ;;
+
+  prune)
+    [ $# -eq 1 ] && [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || die "usage: drivesync prune <YYYY-MM-DD> (UTC)"
+    old=()
+    while IFS= read -r v; do
+      [ -n "$v" ] && [[ "$(basename "$v")" < "$1" ]] && old+=("$v")
+    done <<< "$(list_versions "$DEST/$VERSIONS"; list_versions "$ROOT/$VERSIONS")"
+    [ ${#old[@]} -gt 0 ] || { say "no version older than $1 (UTC)"; exit 0; }
+    lost="drivesync: version folders older than $1 (UTC):"
+    total=0
+    for v in "${old[@]}"; do b=$(dir_bytes "$v"); total=$((total + b)); lost="$lost"$'\n'"  $v  $(human $b)"; done
+    confirm_loss "$lost"
+    for v in "${old[@]}"; do rm -rf "$v" && say "  deleted $v"; done
+    say "${#old[@]} version folder(s) deleted, $(human $total) freed" ;;
+esac

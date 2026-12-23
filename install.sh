@@ -1,39 +1,73 @@
 #!/usr/bin/env bash
-# Installs drivesync. Requires Google Drive for desktop, signed in.
+# Installs drivesync (any Unix with bash, git and the original rsync; on macOS, rsync comes from Homebrew).
+# Run it again after updating drivesync: it keeps the backup folder already configured.
 set -e
 cd "$(dirname "$0")"
+CONFIG="$HOME/.config/drivesync/config"
 
-# Backup folder inside the Google Drive account (each repo goes in a subfolder named after it)
-SUBFOLDER="Drive partagés/Ora/Animations ORA/Développements/backups/apps-resources"
+# ---- The original rsync (3.x). Apple's /usr/bin/rsync is openrsync, which silently ignores --delete when
+# --backup is given, so drivesync could not keep versions with it.
+if [ "$(uname)" = "Darwin" ]; then
+  BREW="$(command -v brew || ls /opt/homebrew/bin/brew /usr/local/bin/brew 2>/dev/null | head -n1 || true)"
+  [ -n "$BREW" ] || { echo "Homebrew is needed to install rsync: install it from https://brew.sh, then run install.sh again."; exit 1; }
+  "$BREW" list --formula rsync >/dev/null 2>&1 || "$BREW" install rsync
+  # The brew prefix's link, not the Cellar path, which changes at each upgrade
+  RSYNC="$("$BREW" --prefix)/bin/rsync"
+else
+  RSYNC="$(command -v rsync || true)"
+fi
+[ -n "$RSYNC" ] && [ -x "$RSYNC" ] || { echo "rsync not found."; exit 1; }
+if "$RSYNC" --version | head -n1 | grep -q openrsync; then
+  echo "$RSYNC is openrsync, which cannot keep versions: install the original rsync (3.x)."; exit 1
+fi
 
-read -r -p "Google Drive account email: " EMAIL
+# ---- Backup folder: kept from an existing config while it is still a folder, otherwise asked.
+DRIVE_ROOT=""
+[ -f "$CONFIG" ] && DRIVE_ROOT="$(source "$CONFIG" >/dev/null 2>&1; printf '%s' "${DRIVE_ROOT:-}")"
+if [ -n "$DRIVE_ROOT" ] && [ -d "$DRIVE_ROOT" ]; then
+  echo "Keeping the backup folder: $DRIVE_ROOT"
+else
+  # Typed by the user: where Google Drive (or another sync tool) keeps its files on disk differs between
+  # systems and the Mac's language, so it is not guessed.
+  # No -r: a path dragged from the Finder or completed with Tab escapes spaces with "\".
+  read -e -p "Backup folder (a project's @dest is relative to it): " DRIVE_ROOT
+  DRIVE_ROOT="${DRIVE_ROOT%"${DRIVE_ROOT##*[![:space:]]}"}"   # trailing spaces (the Finder adds one)
+  case "$DRIVE_ROOT" in
+    \'*\' | \"*\") DRIVE_ROOT="${DRIVE_ROOT:1:${#DRIVE_ROOT}-2}" ;;   # pasted between quotes
+  esac
+  case "$DRIVE_ROOT" in "~/"*) DRIVE_ROOT="$HOME/${DRIVE_ROOT#\~/}" ;; esac
+  [ -d "$DRIVE_ROOT" ] || { echo "Folder not found: $DRIVE_ROOT"; exit 1; }
+fi
 
-# Find the account folder, ignoring upper/lower case in the email
-EMAIL_LC="$(printf '%s' "$EMAIL" | tr '[:upper:]' '[:lower:]')"
-ACCOUNT=""
-for d in "$HOME"/Library/CloudStorage/GoogleDrive-*; do
-  name="$(basename "$d" | tr '[:upper:]' '[:lower:]')"
-  [ "$name" = "googledrive-$EMAIL_LC" ] && ACCOUNT="$d"
-done
-[ -n "$ACCOUNT" ] || { echo "No Google Drive folder found for $EMAIL. Is Google Drive for desktop running and signed in?"; exit 1; }
-
-DRIVE_ROOT="$ACCOUNT/$SUBFOLDER"
-[ -d "$DRIVE_ROOT" ] || { echo "Folder not found: $DRIVE_ROOT"; exit 1; }
-
-mkdir -p "$HOME/bin" "$HOME/.githooks" "$HOME/.config/drivesync"
-cat > "$HOME/.config/drivesync/config" <<EOF
-# Default backup folder (a repo's @dest can point elsewhere)
-DRIVE_ROOT="$DRIVE_ROOT"
-# 1 = when you push, files you deleted locally are also deleted in the backup
-MIRROR=1
-EOF
+# ---- Config. %q quotes for the shell, so a path holding " $ or a backquote still loads.
+mkdir -p "$HOME/bin" "$HOME/.githooks" "$(dirname "$CONFIG")"
+{
+  echo "# Backup folder: a project's relative @dest is below it"
+  printf 'DRIVE_ROOT=%q\n' "$DRIVE_ROOT"
+  echo "# The original rsync (3.x); Apple's /usr/bin/rsync cannot keep versions"
+  printf 'RSYNC=%q\n' "$RSYNC"
+} > "$CONFIG"
 
 cp drivesync "$HOME/bin/"
 cp hooks/* "$HOME/.githooks/"
+# Earlier versions also installed a post-merge hook (a pull after every git pull)
+rm -f "$HOME/.githooks/post-merge"
 chmod +x "$HOME/bin/drivesync" "$HOME/.githooks/"*
 git config --global core.hooksPath "$HOME/.githooks"
 
-# So you can type "drivesync pull" in the terminal
-grep -qs 'HOME/bin' "$HOME/.zprofile" || echo 'export PATH="$HOME/bin:$PATH"' >> "$HOME/.zprofile"
+# ---- Hide every project's .drivesync/ (the versions kept by pulls) from git: git's global ignore list is the
+# file core.excludesFile names, or ~/.config/git/ignore when it names none.
+IGNORE="$(git config --global --type=path --get core.excludesFile || true)"
+[ -n "$IGNORE" ] || IGNORE="${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore"
+mkdir -p "$(dirname "$IGNORE")"
+if ! grep -qxF '.drivesync/' "$IGNORE" 2>/dev/null; then
+  [ -s "$IGNORE" ] && [ -n "$(tail -c1 "$IGNORE")" ] && echo >> "$IGNORE"   # file not ending with a newline
+  echo '.drivesync/' >> "$IGNORE"
+fi
 
-echo "drivesync installed. Backups go to: $DRIVE_ROOT"
+# So you can type "drivesync pull" in the terminal. zsh (the macOS default) reads ~/.zprofile;
+# other login shells read ~/.profile (bash only when there is no ~/.bash_profile).
+case "$(basename "${SHELL:-}")" in zsh) PROFILE="$HOME/.zprofile" ;; *) PROFILE="$HOME/.profile" ;; esac
+grep -qs 'HOME/bin' "$PROFILE" || echo 'export PATH="$HOME/bin:$PATH"' >> "$PROFILE"
+
+echo "drivesync installed. Backups go below: $DRIVE_ROOT"
